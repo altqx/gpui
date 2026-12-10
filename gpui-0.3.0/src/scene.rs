@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -63,6 +64,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub video_frames: Vec<PaintVideoFrame>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -82,6 +84,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.video_frames.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -276,6 +279,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface);
             }
+            Primitive::VideoFrame(mut frame) => {
+                frame.order = order;
+                self.video_frames.push(frame);
+            }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..native_view
@@ -320,6 +327,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.video_frames.sort_by_key(|frame| frame.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -387,6 +395,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            video_frames_start: 0,
+            video_frames_iter: self.video_frames.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -462,6 +472,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    VideoFrame,
     NativeView,
 }
 
@@ -499,6 +510,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    VideoFrame(PaintVideoFrame),
     NativeView(PaintNativeView),
 }
 
@@ -514,6 +526,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::VideoFrame(_) => PrimitiveKind::VideoFrame,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -528,6 +541,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::VideoFrame(frame) => &frame.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -556,6 +570,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::VideoFrame(frame) => &frame.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -585,6 +600,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    video_frames_start: usize,
+    video_frames_iter: Peekable<slice::Iter<'a, PaintVideoFrame>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -622,6 +639,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.video_frames_iter.peek().map(|f| f.order),
+                PrimitiveKind::VideoFrame,
             ),
             (
                 self.native_views_iter
@@ -774,6 +795,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::VideoFrame => {
+                let start = self.video_frames_start;
+                let mut end = start + 1;
+                self.video_frames_iter.next();
+                while self
+                    .video_frames_iter
+                    .next_if(|frame| (frame.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.video_frames_start = end;
+                Some(PrimitiveBatch::VideoFrames(start..end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -822,6 +857,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    VideoFrames(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -855,6 +891,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::VideoFrames(range) => format!("video frames ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1177,6 +1214,135 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// Identifies a persistent GPU video surface whose planar textures are updated in place.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VideoSurfaceId(pub u64);
+
+/// Planar or semi-planar YCbCr pixel layout of a decoded video frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VideoPixelFormat {
+    /// 8-bit 4:2:0 planar (Y, U, V).
+    Yuv420p8,
+    /// 8-bit 4:2:2 planar (Y, U, V).
+    Yuv422p8,
+    /// 8-bit 4:4:4 planar (Y, U, V).
+    Yuv444p8,
+    /// 8-bit 4:2:0 semi-planar (Y, interleaved UV).
+    Nv12,
+    /// 10-bit 4:2:0 planar, little-endian in LSB of u16 (Y, U, V).
+    Yuv420p10Le,
+    /// 10-bit 4:2:2 planar, little-endian in LSB of u16 (Y, U, V).
+    Yuv422p10Le,
+    /// 10-bit 4:4:4 planar, little-endian in LSB of u16 (Y, U, V).
+    Yuv444p10Le,
+    /// 10-bit 4:2:0 semi-planar, little-endian in MSB of u16 (Y, interleaved UV).
+    P010Le,
+    /// 8-bit single-plane premultiplied RGBA (e.g. subtitle overlay composited over video).
+    Rgba8Premul,
+}
+
+impl VideoPixelFormat {
+    /// Whether this format is a single premultiplied RGBA plane rather than YCbCr.
+    pub fn is_rgba(self) -> bool {
+        matches!(self, Self::Rgba8Premul)
+    }
+
+    /// Whether chroma planes are stored as a single interleaved UV plane.
+    pub fn is_biplanar(self) -> bool {
+        matches!(self, Self::Nv12 | Self::P010Le)
+    }
+
+    /// Whether samples are 10-bit stored in 16-bit little-endian words.
+    pub fn is_10bit(self) -> bool {
+        matches!(
+            self,
+            Self::Yuv420p10Le | Self::Yuv422p10Le | Self::Yuv444p10Le | Self::P010Le
+        )
+    }
+
+    /// Chroma plane dimensions `(width, height)` for a luma plane of `(width, height)`.
+    pub fn chroma_size(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Yuv420p8 | Self::Nv12 | Self::Yuv420p10Le | Self::P010Le => {
+                (width.div_ceil(2), height.div_ceil(2))
+            }
+            Self::Yuv422p8 | Self::Yuv422p10Le => (width.div_ceil(2), height),
+            Self::Yuv444p8 | Self::Yuv444p10Le | Self::Rgba8Premul => (width, height),
+        }
+    }
+}
+
+/// YCbCr-to-RGB colour matrix standard.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VideoColorMatrix {
+    /// ITU-R BT.601.
+    Bt601,
+    /// ITU-R BT.709.
+    Bt709,
+    /// ITU-R BT.2020.
+    Bt2020,
+}
+
+/// Sample value range of a YCbCr frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VideoColorRange {
+    /// Studio / TV range (8-bit: Y 16..235, C 16..240; 10-bit: Y 64..940, C 64..960).
+    Limited,
+    /// PC / full range (8-bit: 0..255; 10-bit: 0..1023).
+    Full,
+}
+
+/// Raw plane bytes and row stride in bytes.
+#[derive(Clone, Debug)]
+pub struct VideoPlane {
+    /// Tightly or stride-padded plane pixel bytes.
+    pub bytes: Vec<u8>,
+    /// Byte stride between consecutive rows.
+    pub stride: u32,
+}
+
+/// Decoded planar YCbCr frame ready for GPU upload and conversion.
+#[derive(Debug)]
+pub struct VideoFrameData {
+    /// Monotonic frame identifier per surface; unchanged values skip GPU re-upload.
+    pub generation: u64,
+    /// Luma width in pixels.
+    pub width: u32,
+    /// Luma height in pixels.
+    pub height: u32,
+    /// Planar/semi-planar pixel format.
+    pub format: VideoPixelFormat,
+    /// Colour matrix for YCbCr-to-RGB conversion.
+    pub color_matrix: VideoColorMatrix,
+    /// Sample range (limited or full).
+    pub color_range: VideoColorRange,
+    /// Plane buffers: `[Y, U/UV, V]` (`planes[2]` is `None` for biplanar; only `planes[0]` is used for `Rgba8Premul`).
+    pub planes: [Option<VideoPlane>; 3],
+    /// Optional sub-rectangle `[x, y, width, height]` to upload in place when reusing an existing GPU texture.
+    pub dirty_rect: Option<[u32; 4]>,
+}
+
+/// A planar YCbCr video frame painted into the scene.
+#[derive(Clone, Debug)]
+pub struct PaintVideoFrame {
+    /// Draw order assigned by the scene.
+    pub order: DrawOrder,
+    /// Persistent texture slot identifier.
+    pub surface_id: VideoSurfaceId,
+    /// Destination bounds in scaled pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Clip mask in scaled pixels.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Planar frame data to upload and sample on the GPU.
+    pub frame: Arc<VideoFrameData>,
+}
+
+impl From<PaintVideoFrame> for Primitive {
+    fn from(frame: PaintVideoFrame) -> Self {
+        Primitive::VideoFrame(frame)
     }
 }
 

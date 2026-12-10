@@ -64,6 +64,15 @@ impl D3D11Session {
         .context("Creating DirectX renderer")
     }
 
+    #[cfg(any(feature = "test-support", feature = "headless"))]
+    pub fn create_renderer_from_raw_hwnd(
+        &self,
+        hwnd: *mut std::ffi::c_void,
+        font_params: FontRenderingParams,
+    ) -> Result<D3D11Renderer> {
+        self.create_renderer(HWND(hwnd), font_params)
+    }
+
     /// Rebuilds one window's resources using the recovered session's devices.
     pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
         renderer.handle_device_lost(&self.devices)

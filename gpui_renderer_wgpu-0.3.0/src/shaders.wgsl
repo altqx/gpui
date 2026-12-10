@@ -1505,3 +1505,105 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+// --- video frames --- //
+
+struct VideoFrameParams {
+    bounds: Bounds,
+    content_mask: Bounds,
+    range_params: vec4<f32>,
+    matrix_coeffs: vec4<f32>,
+    sample_scale: f32,
+    layout_flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(1) @binding(0) var<uniform> video_params: VideoFrameParams;
+@group(1) @binding(1) var t_video_y: texture_2d<f32>;
+@group(1) @binding(2) var t_video_u: texture_2d<f32>;
+@group(1) @binding(3) var t_video_v: texture_2d<f32>;
+@group(1) @binding(4) var s_video: sampler;
+
+struct VideoFrameVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) texture_position: vec2<f32>,
+}
+
+fn load_packed_u16(tex: texture_2d<f32>, uv: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<i32>(textureDimensions(tex));
+    let coord = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+    let raw = textureLoad(tex, coord, 0);
+    return vec2<f32>(
+        (raw.r * 255.0 + raw.g * 65280.0) / 65535.0,
+        (raw.b * 255.0 + raw.a * 65280.0) / 65535.0,
+    );
+}
+
+@vertex
+fn vs_video_frame(@builtin(vertex_index) vertex_id: u32) -> VideoFrameVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+
+    var out = VideoFrameVarying();
+    let clipped = clip_to_mask(unit_vertex, video_params.bounds, video_params.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.texture_position = clipped.unit_vertex;
+    return out;
+}
+
+@fragment
+fn fs_video_frame(input: VideoFrameVarying) -> @location(0) vec4<f32> {
+    if ((video_params.layout_flags & 4u) != 0u) {
+        let c = textureSampleLevel(t_video_y, s_video, input.texture_position, 0.0);
+        if (globals.premultiplied_alpha != 0u) {
+            return c;
+        }
+        if (c.a <= 0.0) {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(min(c.rgb / c.a, vec3<f32>(1.0)), c.a);
+    }
+
+    let is_biplanar = (video_params.layout_flags & 1u) != 0u;
+    let is_packed_u16 = (video_params.layout_flags & 2u) != 0u;
+
+    var y = 0.0;
+    var u = 0.0;
+    var v = 0.0;
+
+    if (is_packed_u16) {
+        y = load_packed_u16(t_video_y, input.texture_position).x;
+        if (is_biplanar) {
+            let uv_sample = load_packed_u16(t_video_u, input.texture_position);
+            u = uv_sample.x;
+            v = uv_sample.y;
+        } else {
+            u = load_packed_u16(t_video_u, input.texture_position).x;
+            v = load_packed_u16(t_video_v, input.texture_position).x;
+        }
+    } else {
+        y = textureSampleLevel(t_video_y, s_video, input.texture_position, 0.0).r;
+        if (is_biplanar) {
+            let uv_sample = textureSampleLevel(t_video_u, s_video, input.texture_position, 0.0).rg;
+            u = uv_sample.x;
+            v = uv_sample.y;
+        } else {
+            u = textureSampleLevel(t_video_u, s_video, input.texture_position, 0.0).r;
+            v = textureSampleLevel(t_video_v, s_video, input.texture_position, 0.0).r;
+        }
+    }
+
+    let y_norm = y * video_params.sample_scale;
+    let u_norm = u * video_params.sample_scale;
+    let v_norm = v * video_params.sample_scale;
+
+    let y_adj = (y_norm - video_params.range_params.x) * video_params.range_params.y;
+    let cb = (u_norm - video_params.range_params.z) * video_params.range_params.w;
+    let cr = (v_norm - video_params.range_params.z) * video_params.range_params.w;
+
+    let r = y_adj + video_params.matrix_coeffs.x * cr;
+    let g = y_adj + video_params.matrix_coeffs.y * cb + video_params.matrix_coeffs.z * cr;
+    let b = y_adj + video_params.matrix_coeffs.w * cb;
+
+    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

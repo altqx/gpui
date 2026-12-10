@@ -6051,6 +6051,29 @@ impl Window {
         });
     }
 
+    /// Paint a planar YCbCr video frame into the scene, reusing persistent GPU plane textures
+    /// keyed by `surface_id` and converting to RGB on the GPU.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_video_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        surface_id: crate::VideoSurfaceId,
+        frame: Arc<crate::VideoFrameData>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(crate::PaintVideoFrame {
+            order: 0,
+            surface_id,
+            bounds,
+            content_mask,
+            frame,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(

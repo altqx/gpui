@@ -9,12 +9,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
+    PaintVideoFrame, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
+    VideoColorMatrix, VideoColorRange, VideoPixelFormat, VideoPlane, VideoSurfaceId,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
-use gpui_util::ResultExt;
-#[cfg(feature = "test-support")]
+use gpui_util::{ResultExt, collections::FxHashMap};
+#[cfg(any(feature = "test-support", feature = "headless"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -29,7 +31,7 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
                 D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
-                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_BLEND_ZERO, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
                 D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
@@ -51,7 +53,9 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UNORM,
+                    DXGI_FORMAT_R16G16_UNORM, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -79,6 +83,8 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    video_surfaces: FxHashMap<VideoSurfaceId, VideoSurfaceEntry>,
+    video_frame_counter: u64,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -128,6 +134,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    video_frames: VideoFramePipeline,
 }
 
 struct DirectXGlobalElements {
@@ -229,6 +236,8 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            video_surfaces: FxHashMap::default(),
+            video_frame_counter: 0,
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -338,6 +347,7 @@ impl D3D11Renderer {
                     .log_err();
             }
 
+            self.video_surfaces.clear();
             self.resources.take();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
@@ -429,6 +439,7 @@ impl D3D11Renderer {
             depth_scale,
         )?;
         self.upload_scene_buffers(scene)?;
+        self.prepare_video_frames(scene)?;
 
         let annotation = self
             .devices
@@ -487,6 +498,9 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::VideoFrames(range) => {
+                    self.draw_video_frames(&scene.video_frames[range])
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -514,7 +528,24 @@ impl D3D11Renderer {
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
     /// texture, maps it, and converts BGRA to RGBA.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "headless"))]
+    pub fn render_offscreen(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.skip_draws,
+            "render_offscreen unavailable while recovering from a lost device"
+        );
+        self.render(scene, background_appearance)?;
+        if let Some(devices) = &self.devices {
+            unsafe { devices.device_context.Flush() };
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "test-support", feature = "headless"))]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
@@ -907,6 +938,153 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn prepare_video_frames(&mut self, scene: &Scene) -> Result<()> {
+        self.video_frame_counter = self.video_frame_counter.wrapping_add(1);
+        let current_frame = self.video_frame_counter;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device = &devices.device;
+        let context = &devices.device_context;
+
+        for paint in &scene.video_frames {
+            let frame = &paint.frame;
+            if frame.width == 0 || frame.height == 0 {
+                continue;
+            }
+            let (y_fmt, u_fmt, v_fmt) = video_plane_dxgi_formats(frame.format);
+            let (chroma_w, chroma_h) = frame.format.chroma_size(frame.width, frame.height);
+
+            let needs_alloc = self
+                .video_surfaces
+                .get(&paint.surface_id)
+                .is_none_or(|entry| {
+                    entry.width != frame.width
+                        || entry.height != frame.height
+                        || entry.format != frame.format
+                });
+
+            if needs_alloc {
+                let (y_tex, y_srv) =
+                    create_video_plane_texture(device, frame.width, frame.height, y_fmt)?;
+                let (u_tex, u_srv) = match u_fmt {
+                    Some(fmt) => {
+                        let (t, s) = create_video_plane_texture(device, chroma_w, chroma_h, fmt)?;
+                        (Some(t), Some(s))
+                    }
+                    None => (None, None),
+                };
+                let (v_tex, v_srv) = match v_fmt {
+                    Some(fmt) => {
+                        let (t, s) = create_video_plane_texture(device, chroma_w, chroma_h, fmt)?;
+                        (Some(t), Some(s))
+                    }
+                    None => (None, None),
+                };
+                self.video_surfaces.insert(
+                    paint.surface_id,
+                    VideoSurfaceEntry {
+                        width: frame.width,
+                        height: frame.height,
+                        format: frame.format,
+                        generation: None,
+                        y_texture: y_tex,
+                        y_srv,
+                        u_texture: u_tex,
+                        u_srv,
+                        v_texture: v_tex,
+                        v_srv,
+                        last_used_frame: current_frame,
+                    },
+                );
+            }
+
+            let Some(entry) = self.video_surfaces.get_mut(&paint.surface_id) else {
+                continue;
+            };
+            entry.last_used_frame = current_frame;
+
+            if entry.generation != Some(frame.generation) {
+                let y_rect = if needs_alloc { None } else { frame.dirty_rect };
+                if let Some(plane_y) = &frame.planes[0] {
+                    upload_video_plane(
+                        context,
+                        &entry.y_texture,
+                        frame.width,
+                        frame.height,
+                        y_fmt,
+                        plane_y,
+                        y_rect,
+                    );
+                }
+                if let (Some(u_tex), Some(u_fmt), Some(plane_u)) =
+                    (&entry.u_texture, u_fmt, &frame.planes[1])
+                {
+                    upload_video_plane(context, u_tex, chroma_w, chroma_h, u_fmt, plane_u, None);
+                }
+                if let (Some(v_tex), Some(v_fmt), Some(plane_v)) =
+                    (&entry.v_texture, v_fmt, &frame.planes[2])
+                {
+                    upload_video_plane(context, v_tex, chroma_w, chroma_h, v_fmt, plane_v, None);
+                }
+                entry.generation = Some(frame.generation);
+            }
+        }
+
+        self.video_surfaces
+            .retain(|_, entry| current_frame.wrapping_sub(entry.last_used_frame) <= 2);
+        Ok(())
+    }
+
+    fn draw_video_frames(&self, frames: &[PaintVideoFrame]) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        let pipeline = &self.pipelines.video_frames;
+        let params_buf = pipeline
+            .params_buffer
+            .as_ref()
+            .context("video frame params buffer missing")?;
+
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context.VSSetShader(&pipeline.vertex, None);
+            context.PSSetShader(&pipeline.fragment, None);
+            context.OMSetBlendState(&pipeline.blend_state, None, 0xFFFFFFFF);
+            context.OMSetDepthStencilState(&pipeline.depth_stencil_state, 0);
+            context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+        }
+
+        for paint in frames {
+            let Some(entry) = self.video_surfaces.get(&paint.surface_id) else {
+                continue;
+            };
+            let params = VideoFrameParams::from_paint(paint);
+            update_buffer(context, params_buf, slice::from_ref(&params))?;
+            let srvs = [
+                Some(entry.y_srv.clone()),
+                entry.u_srv.clone().or_else(|| Some(entry.y_srv.clone())),
+                entry
+                    .v_srv
+                    .clone()
+                    .or_else(|| entry.u_srv.clone())
+                    .or_else(|| Some(entry.y_srv.clone())),
+            ];
+            unsafe {
+                context.VSSetConstantBuffers(2, Some(slice::from_ref(&pipeline.params_buffer)));
+                context.PSSetConstantBuffers(2, Some(slice::from_ref(&pipeline.params_buffer)));
+                context.PSSetShaderResources(0, Some(&srvs));
+                context.Draw(4, 0);
+            }
+        }
+
+        unsafe {
+            let unbound = [None, None, None];
+            context.PSSetShaderResources(0, Some(&unbound));
+        }
+        Ok(())
+    }
+
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1063,6 +1241,7 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let video_frames = VideoFramePipeline::new(device)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1075,6 +1254,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            video_frames,
         })
     }
 }
@@ -1150,6 +1330,259 @@ struct GlobalParams {
 struct BatchParams {
     start_index: u32,
     _padding: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct VideoFrameParams {
+    bounds: [f32; 4],
+    content_mask: [f32; 4],
+    range_params: [f32; 4],
+    matrix_coeffs: [f32; 4],
+    sample_scale: f32,
+    layout_flags: u32,
+    _pad: [u32; 2],
+}
+
+impl VideoFrameParams {
+    fn from_paint(paint: &PaintVideoFrame) -> Self {
+        let frame = &paint.frame;
+        let (kr, kb) = match frame.color_matrix {
+            VideoColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
+            VideoColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
+            VideoColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let matrix_coeffs = [
+            2.0 * (1.0 - kr),
+            -2.0 * kb * (1.0 - kb) / kg,
+            -2.0 * kr * (1.0 - kr) / kg,
+            2.0 * (1.0 - kb),
+        ];
+
+        let range_params = match (frame.format.is_10bit(), frame.color_range) {
+            (false, VideoColorRange::Limited) => {
+                [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
+            }
+            (false, VideoColorRange::Full) => [0.0, 1.0, 128.0 / 255.0, 1.0],
+            (true, VideoColorRange::Limited) => [
+                64.0 / 1023.0,
+                1023.0 / 876.0,
+                512.0 / 1023.0,
+                1023.0 / 896.0,
+            ],
+            (true, VideoColorRange::Full) => [0.0, 1.0, 512.0 / 1023.0, 1.0],
+        };
+
+        let sample_scale = match frame.format {
+            VideoPixelFormat::Yuv420p8
+            | VideoPixelFormat::Yuv422p8
+            | VideoPixelFormat::Yuv444p8
+            | VideoPixelFormat::Nv12
+            | VideoPixelFormat::Rgba8Premul => 1.0,
+            VideoPixelFormat::Yuv420p10Le
+            | VideoPixelFormat::Yuv422p10Le
+            | VideoPixelFormat::Yuv444p10Le => 65535.0 / 1023.0,
+            VideoPixelFormat::P010Le => 65535.0 / 65472.0,
+        };
+
+        let layout_flags =
+            (frame.format.is_biplanar() as u32) | ((frame.format.is_rgba() as u32) << 2);
+
+        let to_rect = |b: Bounds<ScaledPixels>| {
+            [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
+        };
+
+        Self {
+            bounds: to_rect(paint.bounds),
+            content_mask: to_rect(paint.content_mask.bounds),
+            range_params,
+            matrix_coeffs,
+            sample_scale,
+            layout_flags,
+            _pad: [0; 2],
+        }
+    }
+}
+
+struct VideoSurfaceEntry {
+    width: u32,
+    height: u32,
+    format: VideoPixelFormat,
+    generation: Option<u64>,
+    y_texture: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    u_texture: Option<ID3D11Texture2D>,
+    u_srv: Option<ID3D11ShaderResourceView>,
+    v_texture: Option<ID3D11Texture2D>,
+    v_srv: Option<ID3D11ShaderResourceView>,
+    last_used_frame: u64,
+}
+
+struct VideoFramePipeline {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    params_buffer: Option<ID3D11Buffer>,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
+}
+
+impl VideoFramePipeline {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vertex = create_vertex_shader(
+            device,
+            shader_bytes(ShaderModule::VideoFrame, ShaderStage::Vertex)?,
+        )?;
+        let fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::VideoFrame, ShaderStage::Fragment)?,
+        )?;
+        let params_buffer = create_constant_buffer::<VideoFrameParams>(device)?;
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0].BlendEnable = true.into();
+        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut blend_state = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend_state)) }?;
+
+        Ok(Self {
+            vertex,
+            fragment,
+            params_buffer,
+            blend_state: blend_state.unwrap(),
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+        })
+    }
+}
+
+fn video_plane_dxgi_formats(
+    format: VideoPixelFormat,
+) -> (DXGI_FORMAT, Option<DXGI_FORMAT>, Option<DXGI_FORMAT>) {
+    match format {
+        VideoPixelFormat::Rgba8Premul => (DXGI_FORMAT_R8G8B8A8_UNORM, None, None),
+        VideoPixelFormat::Yuv420p8 | VideoPixelFormat::Yuv422p8 | VideoPixelFormat::Yuv444p8 => (
+            DXGI_FORMAT_R8_UNORM,
+            Some(DXGI_FORMAT_R8_UNORM),
+            Some(DXGI_FORMAT_R8_UNORM),
+        ),
+        VideoPixelFormat::Nv12 => (DXGI_FORMAT_R8_UNORM, Some(DXGI_FORMAT_R8G8_UNORM), None),
+        VideoPixelFormat::Yuv420p10Le
+        | VideoPixelFormat::Yuv422p10Le
+        | VideoPixelFormat::Yuv444p10Le => (
+            DXGI_FORMAT_R16_UNORM,
+            Some(DXGI_FORMAT_R16_UNORM),
+            Some(DXGI_FORMAT_R16_UNORM),
+        ),
+        VideoPixelFormat::P010Le => (DXGI_FORMAT_R16_UNORM, Some(DXGI_FORMAT_R16G16_UNORM), None),
+    }
+}
+
+fn dxgi_texel_bytes(format: DXGI_FORMAT) -> u32 {
+    match format {
+        DXGI_FORMAT_R8_UNORM => 1,
+        DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R16_UNORM => 2,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R16G16_UNORM => 4,
+        _ => unreachable!("unexpected video DXGI format {format:?}"),
+    }
+}
+
+fn create_video_plane_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+    let texture = texture.context("CreateTexture2D returned None")?;
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }?;
+    let srv = srv.context("CreateShaderResourceView returned None")?;
+    Ok((texture, srv))
+}
+
+fn upload_video_plane(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    plane: &VideoPlane,
+    rect: Option<[u32; 4]>,
+) {
+    let bpp = dxgi_texel_bytes(format);
+    let (rx, ry, rw, rh) = match rect {
+        Some([x, y, w, h]) => {
+            let x = x.min(width);
+            let y = y.min(height);
+            let w = w.min(width - x);
+            let h = h.min(height - y);
+            (x, y, w, h)
+        }
+        None => (0, 0, width, height),
+    };
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let full_row_bytes = width.saturating_mul(bpp);
+    if plane.stride < full_row_bytes {
+        log::warn!(
+            "Skipping D3D11 video plane upload: stride {} < row_bytes {}",
+            plane.stride,
+            full_row_bytes
+        );
+        return;
+    }
+    let start = ry as usize * plane.stride as usize + rx as usize * bpp as usize;
+    let sub_row_bytes = rw as usize * bpp as usize;
+    let span = (rh as usize - 1) * plane.stride as usize + sub_row_bytes;
+    let end = start + span;
+    if plane.bytes.len() < end {
+        log::warn!(
+            "Skipping D3D11 video plane upload: buffer {} < required {}",
+            plane.bytes.len(),
+            end
+        );
+        return;
+    }
+    let dst_box = D3D11_BOX {
+        left: rx,
+        top: ry,
+        front: 0,
+        right: rx + rw,
+        bottom: ry + rh,
+        back: 1,
+    };
+    unsafe {
+        context.UpdateSubresource(
+            texture,
+            0,
+            Some(&dst_box),
+            plane.bytes.as_ptr().add(start) as _,
+            plane.stride,
+            0,
+        );
+    }
 }
 
 struct StructuredBuffer<T> {
@@ -1780,6 +2213,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        VideoFrame,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1823,6 +2257,12 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::VideoFrame, ShaderStage::Vertex) => {
+                compiled_shader!("video_frame_vs")
+            }
+            (ShaderModule::VideoFrame, ShaderStage::Fragment) => {
+                compiled_shader!("video_frame_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.

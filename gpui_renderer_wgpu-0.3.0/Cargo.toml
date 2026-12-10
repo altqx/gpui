@@ -33,6 +33,7 @@ bench-support = [
 ]
 default = []
 font-kit = ["dep:font-kit"]
+headless = ["dep:image"]
 test-support = [
     "gpui/test-support",
     "dep:image",

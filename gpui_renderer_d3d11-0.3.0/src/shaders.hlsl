@@ -1418,3 +1418,70 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Video frames (YUV & premultiplied RGBA overlays)
+**
+*/
+
+cbuffer VideoFrameParams: register(b2) {
+    Bounds video_bounds;
+    Bounds video_content_mask;
+    float4 video_range_params;
+    float4 video_matrix_coeffs;
+    float video_sample_scale;
+    uint video_layout_flags;
+    uint2 video_pad;
+};
+
+Texture2D<float4> t_video_y: register(t0);
+Texture2D<float4> t_video_u: register(t1);
+Texture2D<float4> t_video_v: register(t2);
+
+struct VideoFrameFragmentInput {
+    float4 position: SV_Position;
+    float2 texture_position: TEXCOORD0;
+};
+
+VideoFrameFragmentInput video_frame_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, video_bounds, video_content_mask);
+
+    VideoFrameFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.texture_position = vertex.unit_vertex;
+    return output;
+}
+
+float4 video_frame_fragment(VideoFrameFragmentInput input): SV_Target {
+    if ((video_layout_flags & 4u) != 0u) {
+        return t_video_y.SampleLevel(s_sprite, input.texture_position, 0.0);
+    }
+
+    float y = t_video_y.SampleLevel(s_sprite, input.texture_position, 0.0).r;
+    float u = 0.0;
+    float v = 0.0;
+    if ((video_layout_flags & 1u) != 0u) {
+        float2 uv = t_video_u.SampleLevel(s_sprite, input.texture_position, 0.0).rg;
+        u = uv.x;
+        v = uv.y;
+    } else {
+        u = t_video_u.SampleLevel(s_sprite, input.texture_position, 0.0).r;
+        v = t_video_v.SampleLevel(s_sprite, input.texture_position, 0.0).r;
+    }
+
+    float y_norm = y * video_sample_scale;
+    float u_norm = u * video_sample_scale;
+    float v_norm = v * video_sample_scale;
+
+    float y_adj = (y_norm - video_range_params.x) * video_range_params.y;
+    float cb = (u_norm - video_range_params.z) * video_range_params.w;
+    float cr = (v_norm - video_range_params.z) * video_range_params.w;
+
+    float r = y_adj + video_matrix_coeffs.x * cr;
+    float g = y_adj + video_matrix_coeffs.y * cb + video_matrix_coeffs.z * cr;
+    float b = y_adj + video_matrix_coeffs.w * cb;
+
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
