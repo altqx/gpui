@@ -281,7 +281,7 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.ximc.is_none() {
             return;
         }
 
@@ -294,6 +294,10 @@ impl X11ClientStatePtr {
             state.ximc = Some(ximc);
             return;
         };
+        if !xim_handler.connected {
+            state.restore_xim(ximc, xim_handler);
+            return;
+        }
         let scaled_bounds = bounds.scale(state.scale_factor);
         let ic_attributes = ximc
             .build_ic_attributes()
@@ -829,6 +833,10 @@ impl X11Client {
         let Some((mut ximc, xim_handler)) = state.take_xim() else {
             return;
         };
+        if !xim_handler.connected {
+            state.restore_xim(ximc, xim_handler);
+            return;
+        }
         let mut ic_attributes = ximc
             .build_ic_attributes()
             .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
@@ -869,7 +877,9 @@ impl X11Client {
         state.composing = false;
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+                if xim_handler.connected {
+                    ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+                }
             } else {
                 log::error!("bug: xim handler not set in reset_ime");
             }
