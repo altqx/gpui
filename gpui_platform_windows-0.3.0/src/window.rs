@@ -470,20 +470,16 @@ impl WindowsWindow {
             draw_coordinator,
         } = creation_info;
         register_window_class(icon);
-        let parent_hwnd = if params.kind == WindowKind::Dialog {
-            let parent_window = unsafe { GetActiveWindow() };
-            if parent_window.is_invalid() {
-                None
-            } else {
-                // Disable the parent window to make this dialog modal
-                unsafe {
-                    EnableWindow(parent_window, false).as_bool();
-                };
-                Some(parent_window)
-            }
-        } else {
-            None
-        };
+        let owner_hwnd = matches!(params.kind, WindowKind::Dialog | WindowKind::Floating)
+            .then(|| unsafe { GetActiveWindow() })
+            .filter(|hwnd| !hwnd.is_invalid());
+        let parent_hwnd = owner_hwnd.filter(|_| params.kind == WindowKind::Dialog);
+        if let Some(parent_window) = parent_hwnd {
+            // Disable the parent window to make this dialog modal
+            unsafe {
+                EnableWindow(parent_window, false).as_bool();
+            };
+        }
         let hide_title_bar = params
             .titlebar
             .as_ref()
@@ -513,6 +509,8 @@ impl WindowsWindow {
             let dwexstyle = if params.kind == WindowKind::Dialog {
                 dwstyle |= WS_POPUP | WS_CAPTION;
                 WS_EX_DLGMODALFRAME
+            } else if params.kind == WindowKind::Floating {
+                WS_EX_TOOLWINDOW
             } else {
                 WS_EX_APPWINDOW
             };
@@ -565,7 +563,7 @@ impl WindowsWindow {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                parent_hwnd,
+                owner_hwnd,
                 None,
                 Some(hinstance.into()),
                 Some(&context as *const _ as *const _),
