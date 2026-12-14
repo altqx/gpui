@@ -398,13 +398,13 @@ impl CosmicTextSystemState {
             .db()
             .faces()
             .filter(|face| face.families.iter().any(|family| *name == family.0))
-            .map(|face| (face.id, face.post_script_name.clone()))
+            .map(|face| face.id)
             .collect::<SmallVec<[_; 4]>>();
 
         let cosmic_features = cosmic_font_features(features)?;
 
         let mut loaded_font_ids = SmallVec::new();
-        for (database_id, postscript_name) in families {
+        for database_id in families {
             let key = LoadedFontKey {
                 database_id,
                 font: loaded_font_key.clone(),
@@ -419,26 +419,6 @@ impl CosmicTextSystemState {
                 .font_system
                 .get_font(database_id, cosmic_text::Weight::NORMAL)
                 .context("Could not load font")?;
-
-            // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
-            let allowed_bad_font_names = [
-                "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
-                "Segoe Fluent Icons",
-            ];
-
-            // This only decides whether a face can be a primary font. The
-            // editor measures layout with the width of 'm' and would panic
-            // without it.
-            //
-            // Don't remove the face from the font database. Arabic, Devanagari
-            // and emoji fonts often have no Latin glyphs, and they are exactly
-            // what cosmic-text falls back to when the primary font lacks a
-            // glyph.
-            if font.as_swash().charmap().map('m') == 0
-                && !allowed_bad_font_names.contains(&postscript_name.as_str())
-            {
-                continue;
-            };
 
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
@@ -614,6 +594,14 @@ impl CosmicTextSystemState {
 
     /// The `FontId` that draws `face_font_id`'s variable face at `weight`, or `None` when the
     /// face has no `wght` axis or `weight` is the one it is drawn at already.
+    fn matchable_weight(&self, font_id: FontId, requested: f32) -> f32 {
+        let loaded_font = self.loaded_font(font_id);
+        match loaded_font.font.as_swash().variations().find_by_tag(WGHT) {
+            Some(axis) if (axis.min_value()..=axis.max_value()).contains(&requested) => requested,
+            _ => f32::from(loaded_font.weight.0),
+        }
+    }
+
     fn weight_instance(&mut self, face_font_id: FontId, weight: Weight) -> Option<FontId> {
         if self.loaded_fonts[face_font_id.0].weight == weight {
             return None;
@@ -1020,7 +1008,10 @@ fn find_best_match(
                 .db()
                 .face(database_id)
                 .context("font face not found in database")?;
-            Ok(face_info_into_properties(face_info))
+            let mut properties = face_info_into_properties(face_info);
+            properties.weight =
+                font_kit::properties::Weight(state.matchable_weight(*font_id, font.weight.0));
+            Ok(properties)
         })
         .collect::<Result<SmallVec<[_; 4]>>>()?;
 
@@ -1066,7 +1057,8 @@ fn find_best_match(
             cosmic_text::Style::Italic | cosmic_text::Style::Oblique
         );
         let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
-        let weight_diff = (face_info.weight.0 as i32 - target_weight as i32).unsigned_abs();
+        let weight_diff =
+            (state.matchable_weight(*font_id, target_weight) - target_weight).abs() as u32;
         let score = style_penalty + weight_diff;
 
         if score < best_score {
@@ -1369,6 +1361,63 @@ mod tests {
                 platform_text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::BOLD, gpui::FontStyle::Normal),
                 "{family}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_family_without_latin_glyphs_is_used_by_name_and_latin_falls_back() -> Result<()> {
+        let platform_text_system = text_system()?;
+        platform_text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestHebrew.ttf"
+        ))])?;
+
+        let hebrew_id = platform_text_system.font_id(&gpui::font("GpuiTestHebrew"))?;
+        let text = "\u{05d0}m";
+        let layout = platform_text_system.layout_line(
+            text,
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: hebrew_id,
+                len: text.len(),
+            }],
+        );
+
+        let glyph_fonts = layout
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(move |glyph| (glyph.index, run.font_id))
+            })
+            .sorted_by_key(|(index, _)| *index)
+            .map(|(_, font_id)| font_id)
+            .collect_vec();
+        assert_eq!(glyph_fonts.len(), 2);
+        assert_eq!(glyph_fonts[0], hebrew_id);
+        assert_ne!(glyph_fonts[1], hebrew_id);
+
+        let text_system = gpui::TextSystem::new(Arc::new(platform_text_system));
+        let size = gpui::px(16.0);
+        let latin_id = text_system.resolve_font(&gpui::font("IBM Plex Sans"));
+        let measures: [(
+            &str,
+            fn(&gpui::TextSystem, FontId, Pixels) -> Result<Pixels>,
+        ); 4] = [
+            ("em_width", gpui::TextSystem::em_width),
+            ("em_advance", gpui::TextSystem::em_advance),
+            ("ch_width", gpui::TextSystem::ch_width),
+            ("ch_advance", gpui::TextSystem::ch_advance),
+        ];
+        for (name, measure) in measures {
+            let hebrew = measure(&text_system, hebrew_id, size)?;
+            let latin = measure(&text_system, latin_id, size)?;
+            assert!(latin > Pixels::ZERO, "{name}");
+            assert!(
+                f32::from(hebrew - latin).abs() < 0.01,
+                "{name}: {hebrew:?} vs {latin:?}"
             );
         }
         Ok(())
