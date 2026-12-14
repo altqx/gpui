@@ -311,6 +311,14 @@ impl TextSystem {
         Ok(())
     }
 
+    /// Rounds every glyph advance and horizontal offset to a whole pixel, as Qt does with
+    /// full or medium hinting and on Windows at a device pixel ratio of 1. Off by default.
+    /// Lines laid out before the change are laid out again.
+    pub fn set_whole_pixel_advances(&self, enabled: bool) {
+        self.platform_text_system.set_whole_pixel_advances(enabled);
+        self.font_generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
