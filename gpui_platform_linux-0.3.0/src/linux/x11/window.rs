@@ -76,6 +76,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_STATE_MODAL,
+        _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_SYNC,
         _NET_SUPPORTED,
         _MOTIF_WM_HINTS,
@@ -691,7 +692,7 @@ impl X11WindowState {
                         x_window,
                         atoms._NET_WM_STATE,
                         xproto::AtomEnum::ATOM,
-                        &[atoms._NET_WM_STATE_MODAL],
+                        &[atoms._NET_WM_STATE_MODAL, atoms._NET_WM_STATE_SKIP_TASKBAR],
                     ),
                 )?;
             }

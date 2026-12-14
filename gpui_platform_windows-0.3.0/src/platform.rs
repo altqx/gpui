@@ -777,7 +777,15 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        let named_owner = options.parent.and_then(|parent| {
+            self.raw_window_handles
+                .read()
+                .iter()
+                .map(|tracked| tracked.as_raw())
+                .find(|&hwnd| window_from_hwnd(hwnd).is_some_and(|window| window.handle == parent))
+        });
+        let window =
+            WindowsWindow::new(handle, options, named_owner, self.generate_creation_info()?)?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),

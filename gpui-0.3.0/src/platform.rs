@@ -2849,6 +2849,10 @@ pub struct WindowOptions {
     /// position to the window manager, and Wayland always places windows itself.
     pub platform_placement: bool,
 
+    /// The window that owns this one. Dialog and floating windows otherwise attach to the
+    /// focused window.
+    pub parent: Option<AnyWindowHandle>,
+
     /// The titlebar configuration of the window
     pub titlebar: Option<TitlebarOptions>,
 
@@ -2944,6 +2948,8 @@ pub struct WindowParams {
     pub bounds: Bounds<Pixels>,
 
     pub platform_placement: bool,
+
+    pub parent: Option<AnyWindowHandle>,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3041,6 +3047,7 @@ impl Default for WindowOptions {
         Self {
             window_bounds: None,
             platform_placement: false,
+            parent: None,
             titlebar: Some(TitlebarOptions {
                 title: Default::default(),
                 appears_transparent: Default::default(),

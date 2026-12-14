@@ -447,6 +447,7 @@ impl WindowsWindow {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
+        named_owner: Option<HWND>,
         creation_info: WindowCreationInfo,
     ) -> Result<Self> {
         // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
@@ -471,7 +472,7 @@ impl WindowsWindow {
         } = creation_info;
         register_window_class(icon);
         let owner_hwnd = matches!(params.kind, WindowKind::Dialog | WindowKind::Floating)
-            .then(|| unsafe { GetActiveWindow() })
+            .then(|| named_owner.unwrap_or_else(|| unsafe { GetActiveWindow() }))
             .filter(|hwnd| !hwnd.is_invalid());
         let parent_hwnd = owner_hwnd.filter(|_| params.kind == WindowKind::Dialog);
         if let Some(parent_window) = parent_hwnd {

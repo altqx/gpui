@@ -1965,6 +1965,7 @@ impl Window {
         let WindowOptions {
             window_bounds,
             platform_placement,
+            parent,
             titlebar,
             focus,
             show,
@@ -1997,8 +1998,8 @@ impl Window {
             .and_then(|titlebar| titlebar.title.clone());
 
         // Explicit bounds only make sense on the display they were computed for.
-        let active_window = cx
-            .active_window()
+        let active_window = parent
+            .or_else(|| cx.active_window())
             .filter(|_| window_bounds.is_none() || platform_placement)
             .and_then(|handle| cx.windows.get(handle.window_id())?.as_deref());
         let target_display_id = display_id.or_else(|| active_window.and_then(Window::display_id));
@@ -2027,6 +2028,7 @@ impl Window {
             WindowParams {
                 bounds: window_bounds.get_bounds(),
                 platform_placement,
+                parent,
                 titlebar,
                 kind,
                 is_movable,
@@ -2087,10 +2089,7 @@ impl Window {
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
-            let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
-            if let Some(title) = &initial_window_title {
-                initial_root_node.set_label(title.to_string());
-            }
+            let initial_root_node = a11y::root_node(initial_window_title.as_ref(), is_dialog);
             let initial_tree = accesskit::TreeUpdate {
                 nodes: vec![(ROOT_NODE_ID, initial_root_node)],
                 tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
@@ -2852,6 +2851,7 @@ impl Window {
                 a11y_active_flag,
                 accessibility_force_disabled,
                 initial_window_title,
+                is_dialog,
             ),
         })
     }

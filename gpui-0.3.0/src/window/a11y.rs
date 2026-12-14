@@ -163,6 +163,7 @@ pub(crate) struct A11y {
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
+    is_dialog: bool,
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
@@ -174,11 +175,27 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+pub(crate) fn root_node(window_title: Option<&SharedString>, is_dialog: bool) -> accesskit::Node {
+    let mut node = accesskit::Node::new(if is_dialog {
+        accesskit::Role::Dialog
+    } else {
+        accesskit::Role::Window
+    });
+    if is_dialog {
+        node.set_modal();
+    }
+    if let Some(title) = window_title {
+        node.set_label(title.to_string());
+    }
+    node
+}
+
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
         force_disabled: bool,
         window_title: Option<SharedString>,
+        is_dialog: bool,
     ) -> Self {
         Self {
             force_disabled,
@@ -191,6 +208,7 @@ impl A11y {
             previous: A11yFrameRecord::default(),
             record_complete: false,
             window_title,
+            is_dialog,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
             #[cfg(debug_assertions)]
@@ -310,7 +328,8 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.previous = mem::take(&mut self.current);
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.nodes
+            .begin_frame(root_node(self.window_title.as_ref(), self.is_dialog));
         mem::replace(&mut self.record_complete, false)
     }
 
@@ -681,18 +700,13 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, root_node: accesskit::Node) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
-        let mut root_node = accesskit::Node::new(accesskit::Role::Window);
-        if let Some(title) = window_title {
-            root_node.set_label(title.to_string());
-        }
-
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
         self.focus = None;
@@ -847,7 +861,7 @@ impl A11yNodeBuilder {
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
+    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID, root_node};
     use crate::FocusId;
     use accesskit::{NodeId, Role};
     use std::cell::Cell;
@@ -860,12 +874,12 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(root_node(None, false));
         builder
     }
 
     fn new_a11y() -> A11y {
-        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None, false);
         a11y.begin_frame();
         a11y
     }
@@ -874,7 +888,12 @@ mod tests {
     fn accessibility_enabled_is_independent_of_activation() {
         for force_disabled in [false, true] {
             for active in [false, true] {
-                let mut a11y = A11y::new(Arc::new(AtomicBool::new(active)), force_disabled, None);
+                let mut a11y = A11y::new(
+                    Arc::new(AtomicBool::new(active)),
+                    force_disabled,
+                    None,
+                    false,
+                );
                 a11y.sync_active_flag();
 
                 assert_eq!(a11y.is_enabled(), !force_disabled);
