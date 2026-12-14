@@ -1185,10 +1185,11 @@ fn face_info_into_properties(
 
 fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
     db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
+        skrifa::FontRef::from_index(data, face_index)
+            .map(|font| {
+                [b"COLR", b"CBDT", b"sbix"]
+                    .into_iter()
+                    .any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
             })
             .unwrap_or(false)
     })

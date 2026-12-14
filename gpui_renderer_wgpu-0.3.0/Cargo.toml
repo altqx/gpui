@@ -115,6 +115,9 @@ version = "1"
 [dependencies.raw-window-handle]
 version = "0.6"
 
+[dependencies.skrifa]
+version = "0.44"
+
 [dependencies.smallvec]
 version = "1.6"
 features = [
@@ -124,9 +127,6 @@ features = [
 
 [dependencies.swash]
 version = "0.2.6"
-
-[dependencies.ttf-parser]
-version = "0.25"
 
 [dependencies.unicode-bidi]
 version = "0.3.18"
