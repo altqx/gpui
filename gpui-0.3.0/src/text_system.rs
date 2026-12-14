@@ -613,7 +613,11 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let font_id = self
+                    .fallback_font_stack
+                    .iter()
+                    .find_map(&mut lookup_font)
+                    .or_else(|| self.installed_text_font(&mut lookup_font));
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -627,13 +631,28 @@ impl TextSystem {
         }
         font_id.unwrap_or_else(|| {
             panic!(
-                "failed to resolve font '{}' or any of the fallbacks: {}",
+                "failed to resolve font '{}', any of the fallbacks ({}) or any installed font that can draw Latin text",
                 font.family,
                 self.fallback_font_stack
                     .iter()
                     .map(|fallback| &fallback.family)
                     .join(", ")
             );
+        })
+    }
+
+    /// The first installed family that loads and draws `a`, preferring families named "Sans".
+    fn installed_text_font(
+        &self,
+        lookup_font: &mut impl FnMut(&Font) -> Option<FontId>,
+    ) -> Option<FontId> {
+        let mut families = self.platform_text_system.all_font_names();
+        families.sort_by_key(|family| !family.contains("Sans"));
+        families.into_iter().find_map(|family| {
+            let font_id = lookup_font(&font(family))?;
+            self.platform_text_system
+                .glyph_for_char(font_id, 'a')
+                .map(|_| font_id)
         })
     }
 }
@@ -1436,6 +1455,99 @@ pub(crate) mod font_resolution_tests {
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    struct InstalledFamilies {
+        families: &'static [&'static str],
+        without_latin: &'static str,
+    }
+
+    impl PlatformTextSystem for InstalledFamilies {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.families
+                .iter()
+                .map(|family| family.to_string())
+                .collect()
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            self.families
+                .iter()
+                .position(|family| *family == descriptor.family.as_ref())
+                .map(FontId)
+                .ok_or_else(|| anyhow::anyhow!("{} is not installed", descriptor.family))
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            (self.families[font_id.0] != self.without_latin).then_some(GlyphId(ch as u32))
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn an_installed_latin_family_stands_in_when_no_fallback_is_installed() {
+        for (families, expected) in [
+            (
+                &["Liberation Mono", "Noto Color Emoji", "Zebra Sans"][..],
+                "Zebra Sans",
+            ),
+            (
+                &["Noto Color Emoji", "Liberation Mono"][..],
+                "Liberation Mono",
+            ),
+        ] {
+            let text_system = TextSystem::new(Arc::new(InstalledFamilies {
+                families,
+                without_latin: "Noto Color Emoji",
+            }));
+            let requested = font("DejaVu Sans Mono");
+            let resolved = text_system.resolve_font(&requested);
+            assert_eq!(
+                text_system.get_font_for_id(resolved),
+                Some(font(expected)),
+                "{families:?}"
+            );
+            assert_eq!(text_system.resolve_font(&requested), resolved);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "any installed font that can draw Latin text")]
+    fn no_installed_latin_family_panics_naming_the_search() {
+        let text_system = TextSystem::new(Arc::new(InstalledFamilies {
+            families: &["Noto Color Emoji"],
+            without_latin: "Noto Color Emoji",
+        }));
+        text_system.resolve_font(&font("DejaVu Sans Mono"));
     }
 
     pub(crate) struct CountingTextSystem {
