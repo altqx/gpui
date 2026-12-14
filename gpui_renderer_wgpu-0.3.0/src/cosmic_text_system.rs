@@ -61,7 +61,12 @@ struct CosmicTextSystemState {
     weight_instances: FxHashMap<(FontId, u16), FontId>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    layouts_since_shape_cache_trim: u32,
 }
+
+/// Lines laid out between trims of cosmic-text's per-word shape cache; a trim drops
+/// words not shaped during the last two intervals.
+const SHAPE_RUN_CACHE_TRIM_INTERVAL: u32 = 2048;
 
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
@@ -147,6 +152,7 @@ impl CosmicTextSystem {
             weight_instances: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            layouts_since_shape_cache_trim: 0,
         }))
     }
 
@@ -167,6 +173,7 @@ impl CosmicTextSystem {
             weight_instances: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            layouts_since_shape_cache_trim: 0,
         }))
     }
 }
@@ -337,6 +344,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.font_system.shape_run_cache = Default::default();
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
@@ -637,6 +645,11 @@ impl CosmicTextSystemState {
 
     #[profiling::function]
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
+        self.layouts_since_shape_cache_trim += 1;
+        if self.layouts_since_shape_cache_trim >= SHAPE_RUN_CACHE_TRIM_INTERVAL {
+            self.layouts_since_shape_cache_trim = 0;
+            self.font_system.shape_run_cache.trim(1);
+        }
         if contains_paragraph_separator(text) {
             self.layout_line_with_separators(text, font_size, font_runs)
         } else {
@@ -1743,6 +1756,53 @@ mod tests {
         }
         words.sort_by(|a, b| a.0.total_cmp(&b.0));
         words.into_iter().map(|(_, start)| start).collect()
+    }
+
+    #[test]
+    fn shape_run_cache_reuse_matches_cold_shaping() -> Result<()> {
+        let lines = [
+            "AVA To office \u{2600}Line 123\u{2600} payload",
+            "v\u{0304}v 0:01:23.45 ffi",
+            "\u{05e9}\u{05dc}\u{05d5}\u{05dd} mixed AVA",
+            "office AVA To",
+        ];
+        let cold = text_system()?;
+        let expected = lines
+            .iter()
+            .map(|line| Ok(format!("{:?}", layout_text(&cold, line)?)))
+            .collect::<Result<Vec<_>>>()?;
+
+        let warm = text_system()?;
+        for i in 0..SHAPE_RUN_CACHE_TRIM_INTERVAL + 16 {
+            layout_text(&warm, &format!("office {i} AVA"))?;
+            if i % 512 == 0 {
+                for line in lines {
+                    layout_text(&warm, line)?;
+                }
+            }
+        }
+        for (line, expected) in lines.iter().zip(&expected) {
+            assert_eq!(&format!("{:?}", layout_text(&warm, line)?), expected, "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adding_fonts_reshapes_words_cached_with_missing_glyphs() -> Result<()> {
+        let text_system = text_system()?;
+        let has_missing_glyph = |layout: &LineLayout| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .any(|glyph| glyph.id.0 == 0)
+        };
+        assert!(has_missing_glyph(&layout_text(&text_system, "a\u{2500}b")?));
+
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+
+        assert!(!has_missing_glyph(&layout_text(&text_system, "a\u{2500}b")?));
+        Ok(())
     }
 
     #[test]
