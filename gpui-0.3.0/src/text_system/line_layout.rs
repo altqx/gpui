@@ -932,6 +932,95 @@ impl LineLayoutCache {
         }
     }
 
+    /// Lays out `lines` like [`Self::layout_line`], handing every line missing from both frame
+    /// caches to the platform in one [`PlatformTextSystem::layout_lines`] call.
+    pub fn layout_lines(
+        &self,
+        lines: &[(SharedString, Pixels, &[FontRun], Option<Pixels>)],
+    ) -> Vec<Arc<LineLayout>> {
+        let _font_generation = self.clear_if_font_generation_changed();
+        let mut layouts: Vec<Option<Arc<LineLayout>>> = Vec::with_capacity(lines.len());
+        let mut misses: Vec<usize> = Vec::new();
+        let mut pending: FxHashMap<CacheKeyRef<'_>, usize> = FxHashMap::default();
+        let mut repeats: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            let LineLayoutCacheState {
+                previous_frame,
+                current_frame,
+            } = &mut *state;
+            for (ix, (text, font_size, runs, force_width)) in lines.iter().enumerate() {
+                let key_ref = CacheKeyRef {
+                    text: text.as_ref(),
+                    font_size: *font_size,
+                    runs,
+                    wrap_width: None,
+                    max_lines: None,
+                    force_width: *force_width,
+                };
+                let key = &key_ref as &dyn AsCacheKeyRef;
+                if let Some(layout) = current_frame.lines.get(key) {
+                    layouts.push(Some(layout.clone()));
+                } else if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
+                    current_frame.lines.insert(key.clone(), layout.clone());
+                    current_frame.used_lines.push(key);
+                    layouts.push(Some(layout));
+                } else if let Some(&miss) = pending.get(&key_ref) {
+                    repeats.push((ix, miss));
+                    layouts.push(None);
+                } else {
+                    pending.insert(key_ref, misses.len());
+                    misses.push(ix);
+                    layouts.push(None);
+                }
+            }
+        }
+
+        if !misses.is_empty() {
+            let requests: Vec<LineLayoutRequest<'_>> = misses
+                .iter()
+                .map(|&ix| {
+                    let (text, font_size, runs, _) = &lines[ix];
+                    LineLayoutRequest {
+                        text,
+                        font_size: *font_size,
+                        runs,
+                    }
+                })
+                .collect();
+            let shaped = self.platform_text_system.layout_lines(&requests);
+            let mut state = self.state.borrow_mut();
+            let mut fresh = Vec::with_capacity(misses.len());
+            for (&ix, mut layout) in misses.iter().zip(shaped) {
+                let (text, font_size, runs, force_width) = &lines[ix];
+                if let Some(force_width) = force_width {
+                    apply_force_width_to_layout(&mut layout, *force_width);
+                }
+                let key = Arc::new(CacheKey {
+                    text: text.clone(),
+                    font_size: *font_size,
+                    runs: SmallVec::from(*runs),
+                    wrap_width: None,
+                    max_lines: None,
+                    force_width: *force_width,
+                });
+                let layout = Arc::new(layout);
+                state.current_frame.lines.insert(key.clone(), layout.clone());
+                state.current_frame.used_lines.push(key);
+                layouts[ix] = Some(layout.clone());
+                fresh.push(layout);
+            }
+            for (ix, miss) in repeats {
+                layouts[ix] = Some(fresh[miss].clone());
+            }
+        }
+
+        layouts
+            .into_iter()
+            .map(|layout| layout.expect("every requested line is laid out"))
+            .collect()
+    }
+
     fn clear_if_font_generation_changed(&self) -> usize {
         let font_generation = self.font_generation.load(Ordering::Acquire);
         if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
@@ -978,6 +1067,17 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
             }
         }
     }
+}
+
+/// One line for [`PlatformTextSystem::layout_lines`].
+#[derive(Copy, Clone, Debug)]
+pub struct LineLayoutRequest<'a> {
+    /// The line's text, without newlines.
+    pub text: &'a str,
+    /// The font size to shape at.
+    pub font_size: Pixels,
+    /// The font runs covering `text`.
+    pub runs: &'a [FontRun],
 }
 
 /// A run of text with a single font.

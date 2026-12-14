@@ -812,6 +812,52 @@ impl WindowTextSystem {
             "text argument should not contain newlines"
         );
 
+        let decoration_runs = Self::decoration_runs(runs);
+        let layout = self.layout_line(&text, font_size, runs, force_width);
+
+        ShapedLine {
+            layout,
+            text,
+            decoration_runs,
+        }
+    }
+
+    /// Shapes each line like [`Self::shape_line`]. Lines missing from the frame caches are laid
+    /// out together, so the platform text system can shape them in parallel.
+    pub fn shape_lines(
+        &self,
+        lines: &[(SharedString, Pixels, &[TextRun], Option<Pixels>)],
+    ) -> Vec<ShapedLine> {
+        let font_runs: Vec<Vec<FontRun>> = lines
+            .iter()
+            .map(|(text, _, runs, _)| {
+                debug_assert!(
+                    text.find('\n').is_none(),
+                    "text argument should not contain newlines"
+                );
+                self.font_runs(runs)
+            })
+            .collect();
+        let requests: Vec<(SharedString, Pixels, &[FontRun], Option<Pixels>)> = lines
+            .iter()
+            .zip(&font_runs)
+            .map(|((text, font_size, _, force_width), runs)| {
+                (text.clone(), *font_size, runs.as_slice(), *force_width)
+            })
+            .collect();
+        let layouts = self.line_layout_cache.layout_lines(&requests);
+        lines
+            .iter()
+            .zip(layouts)
+            .map(|((text, _, runs, _), layout)| ShapedLine {
+                layout,
+                text: text.clone(),
+                decoration_runs: Self::decoration_runs(runs),
+            })
+            .collect()
+    }
+
+    fn decoration_runs(runs: &[TextRun]) -> SmallVec<[DecorationRun; 32]> {
         let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
         for run in runs {
             if let Some(last_run) = decoration_runs.last_mut()
@@ -831,14 +877,7 @@ impl WindowTextSystem {
                 strikethrough: run.strikethrough,
             });
         }
-
-        let layout = self.layout_line(&text, font_size, runs, force_width);
-
-        ShapedLine {
-            layout,
-            text,
-            decoration_runs,
-        }
+        decoration_runs
     }
 
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
@@ -1555,6 +1594,7 @@ pub(crate) mod font_resolution_tests {
         pub(crate) font_metrics_calls: AtomicUsize,
         pub(crate) raster_bounds_calls: AtomicUsize,
         pub(crate) rasterize_calls: AtomicUsize,
+        pub(crate) layout_line_calls: AtomicUsize,
         returned_font_id: AtomicUsize,
     }
 
@@ -1565,6 +1605,7 @@ pub(crate) mod font_resolution_tests {
                 font_metrics_calls: AtomicUsize::new(0),
                 raster_bounds_calls: AtomicUsize::new(0),
                 rasterize_calls: AtomicUsize::new(0),
+                layout_line_calls: AtomicUsize::new(0),
                 returned_font_id: AtomicUsize::new(initial_font_id),
             }
         }
@@ -1620,6 +1661,7 @@ pub(crate) mod font_resolution_tests {
             ))
         }
         fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.layout_line_calls.fetch_add(1, Ordering::SeqCst);
             NoopTextSystem::new().layout_line(text, font_size, runs)
         }
         fn recommended_rendering_mode(
@@ -1629,6 +1671,41 @@ pub(crate) mod font_resolution_tests {
         ) -> TextRenderingMode {
             NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
         }
+    }
+
+    #[test]
+    fn shape_lines_lays_out_each_missing_line_once_and_shares_the_frame_cache() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let window_text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let run = |len| TextRun {
+            len,
+            font: font("Test Mono"),
+            ..Default::default()
+        };
+        let one = [run(1)];
+        let six = [run(6)];
+        let cached = window_text_system.shape_line("cached".into(), px(14.), &six, None);
+        let calls_before = platform.layout_line_calls.load(Ordering::SeqCst);
+
+        let lines = window_text_system.shape_lines(&[
+            ("a".into(), px(14.), &one[..], None),
+            ("cached".into(), px(14.), &six[..], None),
+            ("a".into(), px(14.), &one[..], None),
+            ("b".into(), px(14.), &one[..], None),
+        ]);
+
+        assert_eq!(
+            platform.layout_line_calls.load(Ordering::SeqCst) - calls_before,
+            2
+        );
+        assert!(Arc::ptr_eq(&lines[1].layout, &cached.layout));
+        assert!(Arc::ptr_eq(&lines[0].layout, &lines[2].layout));
+        let b = window_text_system.shape_line("b".into(), px(14.), &one, None);
+        assert!(Arc::ptr_eq(&b.layout, &lines[3].layout));
+        assert_eq!(
+            platform.layout_line_calls.load(Ordering::SeqCst) - calls_before,
+            2
+        );
     }
 
     #[test]

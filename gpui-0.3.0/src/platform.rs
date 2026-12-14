@@ -1696,6 +1696,14 @@ pub trait PlatformTextSystem: Send + Sync {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
+    /// Lays out each request as [`Self::layout_line`] would, returning the layouts in request
+    /// order. Text systems that can shape lines in parallel override this.
+    fn layout_lines(&self, requests: &[crate::LineLayoutRequest<'_>]) -> Vec<LineLayout> {
+        requests
+            .iter()
+            .map(|request| self.layout_line(request.text, request.font_size, request.runs))
+            .collect()
+    }
     /// Returns the recommended text rendering mode for the given font and size.
     fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
     -> TextRenderingMode;
