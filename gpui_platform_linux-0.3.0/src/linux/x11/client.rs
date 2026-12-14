@@ -2073,7 +2073,7 @@ impl X11ClientState {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
-                move |mut instant, (), _| {
+                move |instant, (), _| {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
@@ -2094,12 +2094,12 @@ impl X11ClientState {
                     };
                     client.process_x11_events(&xcb_connection).log_err();
 
-                    // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
-                    calloop::timer::TimeoutAction::ToInstant(instant)
+                    calloop::timer::TimeoutAction::ToInstant(next_refresh_instant(
+                        instant,
+                        Instant::now(),
+                        refresh_rate,
+                        super::uncapped_frames(),
+                    ))
                 }
             })
             .expect("Failed to initialize window refresh timer")
@@ -2913,9 +2913,39 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+fn next_refresh_instant(
+    mut instant: Instant,
+    now: Instant,
+    refresh_rate: Duration,
+    uncapped: bool,
+) -> Instant {
+    if uncapped {
+        return now;
+    }
+    // Take into account that some frames have been skipped
+    while instant < now {
+        instant += refresh_rate;
+    }
+    instant
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_refresh_instant_keeps_refresh_cadence_unless_uncapped() {
+        let start = Instant::now();
+        let rate = Duration::from_millis(1);
+        let now = start + Duration::from_micros(2_500);
+        assert_eq!(
+            next_refresh_instant(start, now, rate, false),
+            start + Duration::from_millis(3)
+        );
+        let ahead = now + Duration::from_millis(5);
+        assert_eq!(next_refresh_instant(ahead, now, rate, false), ahead);
+        assert_eq!(next_refresh_instant(start, now, rate, true), now);
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")
