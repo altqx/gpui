@@ -98,6 +98,20 @@ fn query_render_extent(
     })
 }
 
+fn normal_hints(
+    min_size: Option<Size<DevicePixels>>,
+    fixed_size: Option<Size<DevicePixels>>,
+    max_texture_size: Option<u32>,
+) -> WmSizeHints {
+    let as_hint = |size: Size<DevicePixels>| (size.width.0, size.height.0);
+    let mut hints = WmSizeHints::new();
+    hints.min_size = fixed_size.or(min_size).map(as_hint);
+    hints.max_size = fixed_size
+        .map(as_hint)
+        .or_else(|| max_texture_size.map(|max| (max as i32, max as i32)));
+    hints
+}
+
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     match edge {
         ResizeEdge::TopLeft => 0,
@@ -289,6 +303,7 @@ pub struct X11WindowState {
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
+    is_resizable: bool,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
@@ -798,12 +813,13 @@ impl X11WindowState {
             // Set max window size hints based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
-            let mut size_hints = WmSizeHints::new();
-            if let Some(size) = params.window_min_size {
-                size_hints.min_size =
-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
-            }
-            size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            let size_hints = normal_hints(
+                params
+                    .window_min_size
+                    .map(|size| size.to_device_pixels(scale_factor)),
+                (!params.is_resizable).then_some(bounds.size),
+                Some(max_texture_size),
+            );
             check_reply(
                 || {
                     format!(
@@ -869,6 +885,7 @@ impl X11WindowState {
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
+                is_resizable: params.is_resizable,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
@@ -1481,6 +1498,14 @@ impl PlatformWindow for X11Window {
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
+        if !state.is_resizable {
+            check_reply(
+                || "X11 change of WM_SIZE_HINTS failed",
+                normal_hints(None, Some(size), None)
+                    .set_normal_hints(&*self.0.xcb, self.0.x_window),
+            )
+            .log_err();
+        }
 
         check_reply(
             || {
@@ -1502,15 +1527,17 @@ impl PlatformWindow for X11Window {
 
     fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
         let state = self.0.state.borrow();
-        let mut size_hints = WmSizeHints::new();
-        size_hints.min_size = size.map(|size| {
-            let size = size.to_device_pixels(state.scale_factor);
-            (size.width.0, size.height.0)
-        });
-        size_hints.max_size = state.renderer.as_ref().map(|renderer| {
-            let max = renderer.max_texture_size() as i32;
-            (max, max)
-        });
+        if !state.is_resizable {
+            return;
+        }
+        let size_hints = normal_hints(
+            size.map(|size| size.to_device_pixels(state.scale_factor)),
+            None,
+            state
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.max_texture_size()),
+        );
         check_reply(
             || "X11 change of WM_SIZE_HINTS failed",
             size_hints.set_normal_hints(&*self.0.xcb, self.0.x_window),

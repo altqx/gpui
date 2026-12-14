@@ -113,6 +113,7 @@ pub struct WaylandWindowState {
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
+    is_resizable: bool,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -555,6 +556,13 @@ pub struct WaylandWindowStatePtr {
     frame_ping: Ping,
 }
 
+fn fix_toplevel_size(toplevel: &xdg_toplevel::XdgToplevel, size: Size<Pixels>) {
+    let width = f32::from(size.width) as i32;
+    let height = f32::from(size.height) as i32;
+    toplevel.set_min_size(width, height);
+    toplevel.set_max_size(width, height);
+}
+
 impl WaylandWindowState {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -610,9 +618,13 @@ impl WaylandWindowState {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
+            if options.is_resizable {
+                xdg_state
+                    .toplevel
+                    .set_max_size(max_texture_size, max_texture_size);
+            } else {
+                fix_toplevel_size(&xdg_state.toplevel, bounds.size);
+            }
         }
 
         Ok(Self {
@@ -621,6 +633,7 @@ impl WaylandWindowState {
             children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
+            is_resizable: options.is_resizable,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -1873,7 +1886,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
         let state = self.borrow();
-        let Some(toplevel) = state.surface_state.toplevel() else {
+        let Some(toplevel) = state
+            .surface_state
+            .toplevel()
+            .filter(|_| state.is_resizable)
+        else {
             return;
         };
         let (width, height) = size.map_or((0, 0), |size| {
@@ -1911,6 +1928,12 @@ impl PlatformWindow for WaylandWindow {
                     .reposition_popup(&state.globals, size, parent_geometry);
             }
             return;
+        }
+
+        if !state.is_resizable
+            && let Some(toplevel) = state.surface_state.toplevel()
+        {
+            fix_toplevel_size(toplevel, size);
         }
 
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
