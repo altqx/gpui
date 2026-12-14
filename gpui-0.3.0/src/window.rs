@@ -24,8 +24,8 @@ use crate::{
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1927,6 +1927,35 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+fn centered_over(
+    owner: Bounds<Pixels>,
+    window_bounds: WindowBounds,
+    display: Option<&dyn PlatformDisplay>,
+) -> WindowBounds {
+    let center = |bounds: Bounds<Pixels>| {
+        let centered = Bounds::centered_at(owner.center(), bounds.size);
+        let Some(visible) = display.map(|display| display.visible_bounds()) else {
+            return centered;
+        };
+        let x = centered
+            .origin
+            .x
+            .min(visible.right() - bounds.size.width)
+            .max(visible.left());
+        let y = centered
+            .origin
+            .y
+            .min(visible.bottom() - bounds.size.height)
+            .max(visible.top());
+        Bounds::new(point(x, y), bounds.size)
+    };
+    match window_bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(center(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(center(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(center(bounds)),
+    }
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -1935,6 +1964,7 @@ impl Window {
     ) -> Result<Self> {
         let WindowOptions {
             window_bounds,
+            platform_placement,
             titlebar,
             focus,
             show,
@@ -1969,7 +1999,7 @@ impl Window {
         // Explicit bounds only make sense on the display they were computed for.
         let active_window = cx
             .active_window()
-            .filter(|_| window_bounds.is_none())
+            .filter(|_| window_bounds.is_none() || platform_placement)
             .and_then(|handle| cx.windows.get(handle.window_id())?.as_deref());
         let target_display_id = display_id.or_else(|| active_window.and_then(Window::display_id));
         let display = target_display_id
@@ -1985,10 +2015,18 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
+        let is_dialog = kind == WindowKind::Dialog;
+        let window_bounds = match active_window {
+            Some(owner) if platform_placement && is_dialog => {
+                centered_over(owner.bounds(), window_bounds, display.as_deref())
+            }
+            _ => window_bounds,
+        };
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
+                platform_placement,
                 titlebar,
                 kind,
                 is_movable,
@@ -8987,6 +9025,35 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[test]
+    fn a_placed_dialog_centres_over_its_owner_and_stays_on_the_display() {
+        let display = crate::TestDisplay::new();
+        let dialog_size = size(px(400.), px(300.));
+        let owner_size = size(px(800.), px(600.));
+        let dialog_origin = |owner_origin| {
+            super::centered_over(
+                Bounds::new(owner_origin, owner_size),
+                WindowBounds::Windowed(Bounds::new(point(px(5.), px(5.)), dialog_size)),
+                Some(&display),
+            )
+            .get_bounds()
+            .origin
+        };
+
+        assert_eq!(
+            dialog_origin(point(px(100.), px(100.))),
+            point(px(300.), px(250.))
+        );
+        assert_eq!(
+            dialog_origin(point(px(1820.), px(1030.))),
+            point(px(1520.), px(780.))
+        );
+        assert_eq!(
+            dialog_origin(point(px(-900.), px(-700.))),
+            point(px(0.), px(0.))
+        );
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {

@@ -536,6 +536,14 @@ impl X11WindowState {
             bounds.size.width = 800.into();
             bounds.size.height = 600.into();
         }
+        if params.platform_placement {
+            bounds.origin = Default::default();
+        }
+        let window_origin_x = if params.platform_placement {
+            0
+        } else {
+            bounds.origin.x.0 + 2
+        };
 
         check_reply(
             || {
@@ -544,7 +552,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    window_origin_x,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -554,7 +562,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                window_origin_x as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -580,7 +588,7 @@ impl X11WindowState {
             )?;
 
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
-            if reply.x == 0 && reply.y == 0 {
+            if !params.platform_placement && reply.x == 0 && reply.y == 0 {
                 bounds.origin.x.0 += 2;
                 // Work around a bug where our rendered content appears
                 // outside the window bounds when opened at the default position

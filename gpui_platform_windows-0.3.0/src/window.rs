@@ -583,8 +583,14 @@ impl WindowsWindow {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd)?;
-        let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+        let keep_default_origin = params.platform_placement && !dwstyle.contains(WS_POPUP);
+        let placement = retrieve_window_placement(
+            hwnd,
+            display,
+            params.bounds,
+            &this.state.border_offset,
+            keep_default_origin,
+        )?;
         if params.show {
             let mut placement = placement;
             if !params.focus {
@@ -1641,6 +1647,7 @@ fn retrieve_window_placement(
     display: WindowsDisplay,
     initial_bounds: Bounds<Pixels>,
     border_offset: &WindowBorderOffset,
+    keep_default_origin: bool,
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -1661,7 +1668,18 @@ fn retrieve_window_placement(
     // and would otherwise throw off the physical position (e.g. leaving the window
     // partially off-screen when moved to a monitor with a different scale factor).
     let bounds = bounds.to_device_pixels(display.scale_factor());
-    placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
+    let rect = calculate_window_rect(bounds, border_offset);
+    placement.rcNormalPosition = if keep_default_origin {
+        let RECT { left, top, .. } = placement.rcNormalPosition;
+        RECT {
+            left,
+            top,
+            right: left + rect.right - rect.left,
+            bottom: top + rect.bottom - rect.top,
+        }
+    } else {
+        rect
+    };
     Ok(placement)
 }
 
