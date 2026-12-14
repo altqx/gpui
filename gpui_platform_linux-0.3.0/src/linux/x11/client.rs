@@ -424,7 +424,7 @@ impl X11Connection {
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
         let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+            wm_supports(&xcb_connection, &atoms, root, atoms._GTK_FRAME_EXTENTS);
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -2370,10 +2370,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+pub(crate) fn wm_supports(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
+    atom: xproto::Atom,
 ) -> bool {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
@@ -2396,7 +2397,7 @@ fn check_gtk_frame_extents_supported(
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
         .collect();
 
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+    supported_atom_ids.contains(&atom)
 }
 
 fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
