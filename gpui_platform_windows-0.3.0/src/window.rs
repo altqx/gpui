@@ -48,7 +48,7 @@ impl std::ops::Deref for WindowsWindow {
 pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
-    pub min_size: Option<Size<Pixels>>,
+    pub min_size: Cell<Option<Size<Pixels>>>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
@@ -171,7 +171,7 @@ impl WindowsWindowState {
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
-            min_size,
+            min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
@@ -689,6 +689,34 @@ impl PlatformWindow for WindowsWindow {
                         SWP_NOMOVE,
                     )
                     .context("unable to set window content size")
+                    .log_err();
+                }
+            })
+            .detach();
+    }
+
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.state.min_size.set(size);
+    }
+
+    fn set_position(&mut self, origin: Point<Pixels>) {
+        let hwnd = self.inner.hwnd;
+        let bounds = gpui::bounds(origin, self.bounds().size).to_device_pixels(self.scale_factor());
+        let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to move the window")
                     .log_err();
                 }
             })

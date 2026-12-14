@@ -1871,6 +1871,18 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().bounds.size
     }
 
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        let state = self.borrow();
+        let Some(toplevel) = state.surface_state.toplevel() else {
+            return;
+        };
+        let (width, height) = size.map_or((0, 0), |size| {
+            (f32::from(size.width) as i32, f32::from(size.height) as i32)
+        });
+        toplevel.set_min_size(width, height);
+        state.surface.commit();
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.borrow();
 

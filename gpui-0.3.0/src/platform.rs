@@ -1312,6 +1312,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn resize(&mut self, size: Size<Pixels>);
+    /// Sets the smallest content size the user can resize the window to.
+    fn set_min_size(&mut self, _size: Option<Size<Pixels>>) {}
+    /// Moves the window so its content origin is at `origin` in global coordinates.
+    fn set_position(&mut self, _origin: Point<Pixels>) {}
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;

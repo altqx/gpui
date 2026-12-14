@@ -3598,6 +3598,19 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Sets the smallest content size the user can resize the window to, or removes the limit.
+    /// The window keeps its current size; call [`Window::resize`] to grow it to the new minimum.
+    pub fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.platform_window.set_min_size(size);
+    }
+
+    /// Moves the window so the origin of [`Window::bounds`] is at `origin`. Does nothing on
+    /// Wayland, where clients can't place their windows; on X11 the window manager may adjust
+    /// the position for its frame.
+    pub fn set_position(&mut self, origin: Point<Pixels>) {
+        self.platform_window.set_position(origin);
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
