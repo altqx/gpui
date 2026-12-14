@@ -433,30 +433,56 @@ impl TextSystem {
 
     /// Returns the width of an `em`.
     ///
-    /// Uses the width of the `m` character in the given font and size.
+    /// Uses the width of the `m` character in the given font and size, or its
+    /// shaped width from a fallback font when the font has no `m`.
     pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
+        self.typographic_width(font_id, font_size, 'm')
     }
 
     /// Returns the advance width of an `em`.
     ///
-    /// Uses the advance width of the `m` character in the given font and size.
+    /// Uses the advance width of the `m` character in the given font and size,
+    /// or its shaped width from a fallback font when the font has no `m`.
     pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, 'm')?.width)
+        self.advance_width(font_id, font_size, 'm')
     }
 
     /// Returns the width of an `ch`.
     ///
-    /// Uses the width of the `0` character in the given font and size.
+    /// Uses the width of the `0` character in the given font and size, or its
+    /// shaped width from a fallback font when the font has no `0`.
     pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, '0')?.size.width)
+        self.typographic_width(font_id, font_size, '0')
     }
 
     /// Returns the advance width of an `ch`.
     ///
-    /// Uses the advance width of the `0` character in the given font and size.
+    /// Uses the advance width of the `0` character in the given font and size,
+    /// or its shaped width from a fallback font when the font has no `0`.
     pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, '0')?.width)
+        self.advance_width(font_id, font_size, '0')
+    }
+
+    fn typographic_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Pixels> {
+        if self.has_glyph(font_id, ch) {
+            Ok(self.typographic_bounds(font_id, font_size, ch)?.size.width)
+        } else {
+            Ok(self.layout_width(font_id, font_size, ch))
+        }
+    }
+
+    fn advance_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Pixels> {
+        if self.has_glyph(font_id, ch) {
+            Ok(self.advance(font_id, font_size, ch)?.width)
+        } else {
+            Ok(self.layout_width(font_id, font_size, ch))
+        }
+    }
+
+    fn has_glyph(&self, font_id: FontId, ch: char) -> bool {
+        self.platform_text_system
+            .glyph_for_char(font_id, ch)
+            .is_some()
     }
 
     /// Get the number of font size units per 'em square',
