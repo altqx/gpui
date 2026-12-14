@@ -1,11 +1,12 @@
 use anyhow::{Context as _, Ok, Result};
+use crate::shaping_pool::{ShapeJob, Shaper, ShapingPool};
 use cosmic_text::{
-    Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    Attrs, AttrsList, Family, Font as CosmicTextFont, FontFeatures as CosmicFontFeatures,
+    FontSystem, Stretch, Style, Weight,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
+    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, LineLayoutRequest, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
@@ -47,8 +48,8 @@ struct LoadedFontKey {
 }
 
 struct CosmicTextSystemState {
-    font_system: FontSystem,
-    scratch: ShapeBuffer,
+    shaper: Shaper,
+    shaping_pool: ShapingPool,
     swash_scale_context: ScaleContext,
     pending_glyph_images: FxHashMap<RenderGlyphParams, swash::scale::image::Image>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
@@ -59,12 +60,7 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
-    layouts_since_shape_cache_trim: u32,
 }
-
-/// Lines laid out between trims of cosmic-text's per-word shape cache; a trim drops
-/// words not shaped during the last two intervals.
-const SHAPE_RUN_CACHE_TRIM_INTERVAL: u32 = 2048;
 
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
@@ -108,6 +104,7 @@ impl CosmicTextSystem {
             .get(font_id.0)
             .context("invalid font ID")?;
         let face = state
+            .shaper
             .font_system
             .db()
             .face(font.font.id())
@@ -137,8 +134,8 @@ impl CosmicTextSystem {
         let font_system = FontSystem::new();
 
         Self(RwLock::new(CosmicTextSystemState {
-            font_system,
-            scratch: ShapeBuffer::default(),
+            shaper: Shaper::new(font_system),
+            shaping_pool: ShapingPool::new(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: FxHashMap::default(),
             loaded_fonts: Vec::new(),
@@ -146,7 +143,6 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
-            layouts_since_shape_cache_trim: 0,
         }))
     }
 
@@ -157,8 +153,8 @@ impl CosmicTextSystem {
         );
 
         Self(RwLock::new(CosmicTextSystemState {
-            font_system,
-            scratch: ShapeBuffer::default(),
+            shaper: Shaper::new(font_system),
+            shaping_pool: ShapingPool::new(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: FxHashMap::default(),
             loaded_fonts: Vec::new(),
@@ -166,7 +162,6 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
-            layouts_since_shape_cache_trim: 0,
         }))
     }
 }
@@ -184,6 +179,7 @@ impl PlatformTextSystem for CosmicTextSystem {
         let mut result = self
             .0
             .read()
+            .shaper
             .font_system
             .db()
             .faces()
@@ -281,6 +277,10 @@ impl PlatformTextSystem for CosmicTextSystem {
         self.0.write().layout_line(text, font_size, runs)
     }
 
+    fn layout_lines(&self, requests: &[LineLayoutRequest<'_>]) -> Vec<LineLayout> {
+        self.0.write().layout_lines(requests)
+    }
+
     fn recommended_rendering_mode(
         &self,
         _font_id: FontId,
@@ -297,7 +297,7 @@ impl CosmicTextSystemState {
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_font(font_id);
-        let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
+        let Some(face) = self.shaper.font_system.db().face(loaded_font.font.id()) else {
             log::warn!("font face not found in database for font_id {:?}", font_id);
             return None;
         };
@@ -323,11 +323,11 @@ impl CosmicTextSystemState {
             };
             let primary_attributes =
                 properties.attributes(font_id, &properties.primary_family_name);
-            self.font_system.get_font_matches(&primary_attributes);
+            self.shaper.font_system.get_font_matches(&primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
                 let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
-                self.font_system.get_font_matches(&fallback_attributes);
+                self.shaper.font_system.get_font_matches(&fallback_attributes);
             }
         }
     }
@@ -335,11 +335,12 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
-        self.font_system.shape_run_cache = Default::default();
-        let db = self.font_system.db_mut();
+        self.shaper.clear_shape_cache();
+        let db = self.shaper.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
+        self.shaping_pool.fonts_changed(&self.shaper.font_system);
         Ok(())
     }
 
@@ -379,7 +380,7 @@ impl CosmicTextSystemState {
                         continue;
                     };
                     let db_id = self.loaded_fonts[fb_id.0].font.id();
-                    if let Some(face) = self.font_system.db().face(db_id)
+                    if let Some(face) = self.shaper.font_system.db().face(db_id)
                         && let Some(family) = face.families.first()
                     {
                         chain.push((fb_id, SharedString::from(family.0.clone())));
@@ -393,6 +394,7 @@ impl CosmicTextSystemState {
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
 
         let families = self
+            .shaper
             .font_system
             .db()
             .faces()
@@ -415,6 +417,7 @@ impl CosmicTextSystemState {
             }
 
             let font = self
+                .shaper
                 .font_system
                 .get_font(database_id, cosmic_text::Weight::NORMAL)
                 .context("Could not load font")?;
@@ -444,7 +447,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                has_color_glyphs: has_color_glyphs(self.shaper.font_system.db(), database_id),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
@@ -582,6 +585,7 @@ impl CosmicTextSystemState {
             Ok(FontId(ix))
         } else {
             let font = self
+                .shaper
                 .font_system
                 .get_font(id, cosmic_text::Weight::NORMAL)
                 .context("failed to get fallback font from cosmic-text font system")?;
@@ -589,7 +593,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                has_color_glyphs: has_color_glyphs(self.shaper.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
             });
 
@@ -599,11 +603,6 @@ impl CosmicTextSystemState {
 
     #[profiling::function]
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.layouts_since_shape_cache_trim += 1;
-        if self.layouts_since_shape_cache_trim >= SHAPE_RUN_CACHE_TRIM_INTERVAL {
-            self.layouts_since_shape_cache_trim = 0;
-            self.font_system.shape_run_cache.trim(1);
-        }
         if contains_paragraph_separator(text) {
             self.layout_line_with_separators(text, font_size, font_runs)
         } else {
@@ -697,6 +696,42 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        let attrs_list = self.attrs_for_runs(text, font_runs);
+        let layout = self.shaper.shape(text, &attrs_list, f32::from(font_size));
+        self.finish_layout(text, font_size, font_runs, layout.as_ref())
+    }
+
+    /// Lays out each request as [`Self::layout_line`] does, shaping the lines without paragraph
+    /// separators together on the shaping pool.
+    fn layout_lines(&mut self, requests: &[LineLayoutRequest<'_>]) -> Vec<LineLayout> {
+        let mut jobs = Vec::new();
+        for request in requests {
+            if !contains_paragraph_separator(request.text) {
+                jobs.push(ShapeJob {
+                    text: request.text.to_owned(),
+                    attrs: self.attrs_for_runs(request.text, request.runs),
+                    font_size: f32::from(request.font_size),
+                });
+            }
+        }
+        let mut shaped = self
+            .shaping_pool
+            .shape(&mut self.shaper, jobs)
+            .into_iter();
+        requests
+            .iter()
+            .map(|request| {
+                if contains_paragraph_separator(request.text) {
+                    self.layout_line_with_separators(request.text, request.font_size, request.runs)
+                } else {
+                    let layout = shaped.next().expect("one shaped layout per batched line");
+                    self.finish_layout(request.text, request.font_size, request.runs, layout.as_ref())
+                }
+            })
+            .collect()
+    }
+
+    fn attrs_for_runs(&self, text: &str, font_runs: &[FontRun]) -> AttrsList {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         for run in font_runs {
@@ -746,27 +781,17 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
-            &mut self.font_system,
-            text,
-            &attrs_list,
-            cosmic_text::Shaping::Advanced,
-            4,
-        );
-        let mut layout_lines = Vec::with_capacity(1);
-        line.layout_to_buffer(
-            &mut self.scratch,
-            f32::from(font_size),
-            None, // We do our own wrapping
-            cosmic_text::Wrap::None,
-            Ellipsize::None,
-            None,
-            &mut layout_lines,
-            None,
-            cosmic_text::Hinting::Disabled,
-        );
+        attrs_list
+    }
 
-        let Some(layout) = layout_lines.first() else {
+    fn finish_layout(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        layout: Option<&cosmic_text::LayoutLine>,
+    ) -> LineLayout {
+        let Some(layout) = layout else {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
@@ -908,6 +933,7 @@ impl CosmicTextSystemState {
         };
         let loaded_font = self.loaded_font(font_id);
         let is_monospace = self
+            .shaper
             .font_system
             .db()
             .face(loaded_font.font.id())
@@ -971,6 +997,7 @@ fn find_best_match(
         .map(|font_id| {
             let database_id = state.loaded_font(*font_id).font.id();
             let face_info = state
+                .shaper
                 .font_system
                 .db()
                 .face(database_id)
@@ -1011,6 +1038,7 @@ fn find_best_match(
     for (index, font_id) in candidates.iter().enumerate() {
         let database_id = state.loaded_font(*font_id).font.id();
         let face_info = state
+            .shaper
             .font_system
             .db()
             .face(database_id)
@@ -1452,7 +1480,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
 
         let warm = text_system()?;
-        for i in 0..SHAPE_RUN_CACHE_TRIM_INTERVAL + 16 {
+        for i in 0..crate::shaping_pool::SHAPE_RUN_CACHE_TRIM_INTERVAL + 16 {
             layout_text(&warm, &format!("office {i} AVA"))?;
             if i % 512 == 0 {
                 for line in lines {
@@ -1481,6 +1509,142 @@ mod tests {
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
 
         assert!(!has_missing_glyph(&layout_text(&text_system, "a\u{2500}b")?));
+        Ok(())
+    }
+
+    const SHAPING_CORPUS: &[&str] = &[
+        "AVA To office \u{2600}Line 123\u{2600} payload",
+        "v\u{0304}v 0:01:23.45 ffi",
+        "\u{05e9}\u{05dc}\u{05d5}\u{05dd} mixed AVA",
+        "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}",
+        "\u{65e5}\u{672c}\u{8a9e} \u{3072}\u{3089}\u{304c}\u{306a} 123",
+        "a\u{2500}b",
+    ];
+
+    fn random_grid_lines(frames: usize, rows: usize) -> Vec<String> {
+        const WORDS: &[&str] = &[
+            "Line", "benchmark", "payload", "office", "AVA", "\u{2600}", "ffi", "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}", "\u{65e5}\u{672c}\u{8a9e}", "Default", "Actor",
+        ];
+        let mut seed: u64 = 0x2330_5eed;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let mut lines = Vec::with_capacity(frames * rows * 3);
+        for _ in 0..frames {
+            for _ in 0..rows {
+                let n = next() % 50_000;
+                lines.push(n.to_string());
+                lines.push(format!("0:{:02}:{:02}.{:02}", next() % 60, next() % 60, next() % 100));
+                let words = 1 + next() % 6;
+                lines.push((0..words).map(|_| WORDS[next() % WORDS.len()]).join(" "));
+            }
+        }
+        lines
+    }
+
+    fn layout_serially(text_system: &CosmicTextSystem, lines: &[&str]) -> Result<Vec<String>> {
+        lines
+            .iter()
+            .map(|line| Ok(format!("{:?}", layout_text(text_system, line)?)))
+            .collect()
+    }
+
+    fn layout_in_batch(text_system: &CosmicTextSystem, lines: &[&str]) -> Result<Vec<String>> {
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let runs: Vec<[FontRun; 1]> = lines
+            .iter()
+            .map(|line| [FontRun { len: line.len(), font_id }])
+            .collect();
+        let requests: Vec<LineLayoutRequest<'_>> = lines
+            .iter()
+            .zip(&runs)
+            .map(|(line, runs)| LineLayoutRequest {
+                text: line,
+                font_size: gpui::px(14.0),
+                runs,
+            })
+            .collect();
+        Ok(text_system
+            .layout_lines(&requests)
+            .iter()
+            .map(|layout| format!("{layout:?}"))
+            .collect())
+    }
+
+    fn with_ready_workers(text_system: &CosmicTextSystem, warm_up: &[&str]) -> Result<()> {
+        text_system.0.write().shaping_pool = ShapingPool::with_worker_count(3);
+        layout_in_batch(text_system, warm_up)?;
+        let state = text_system.0.read();
+        assert_eq!(state.shaping_pool.started_workers(), 3);
+        state.shaping_pool.wait_until_ready();
+        Ok(())
+    }
+
+    fn assert_parallel_matches_serial(serial: &CosmicTextSystem, parallel: &CosmicTextSystem) -> Result<()> {
+        let random = random_grid_lines(120, 8);
+        let mut lines: Vec<&str> = SHAPING_CORPUS.to_vec();
+        lines.extend(random.iter().map(String::as_str));
+        let expected = layout_serially(serial, &lines)?;
+        let mut actual = Vec::new();
+        for batch in lines.chunks(37) {
+            actual.extend(layout_in_batch(parallel, batch)?);
+        }
+        for ((line, expected), actual) in lines.iter().zip(&expected).zip(&actual) {
+            assert_eq!(actual, expected, "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_shaping_matches_serial_shaping() -> Result<()> {
+        let serial = text_system()?;
+        let parallel = text_system()?;
+        with_ready_workers(&parallel, &[SHAPING_CORPUS[0]; 32])?;
+        assert_parallel_matches_serial(&serial, &parallel)
+    }
+
+    #[test]
+    fn parallel_shaping_matches_serial_shaping_with_installed_fallback_fonts() -> Result<()> {
+        let serial = CosmicTextSystem::new("IBM Plex Sans");
+        serial.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let parallel = CosmicTextSystem::new("IBM Plex Sans");
+        parallel.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        with_ready_workers(&parallel, &[SHAPING_CORPUS[0]; 32])?;
+        assert_parallel_matches_serial(&serial, &parallel)
+    }
+
+    #[test]
+    fn parallel_shaping_follows_fonts_added_mid_session() -> Result<()> {
+        let serial = text_system()?;
+        let parallel = text_system()?;
+        with_ready_workers(&parallel, &[SHAPING_CORPUS[0]; 32])?;
+
+        serial.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        parallel.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let lines: Vec<&str> = SHAPING_CORPUS.iter().copied().cycle().take(48).collect();
+        let expected = layout_serially(&serial, &lines)?;
+        assert_eq!(layout_in_batch(&parallel, &lines)?, expected);
+
+        parallel.0.read().shaping_pool.wait_until_ready();
+        assert_eq!(layout_in_batch(&parallel, &lines)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn shaping_threads_start_only_for_large_batches_and_stop_on_drop() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.0.write().shaping_pool = ShapingPool::with_worker_count(3);
+        layout_text(&text_system, "single line")?;
+        let small = vec!["small batch"; crate::shaping_pool::PARALLEL_SHAPING_MIN_LINES - 1];
+        layout_in_batch(&text_system, &small)?;
+        assert_eq!(text_system.0.read().shaping_pool.started_workers(), 0);
+
+        let large = vec!["large batch"; crate::shaping_pool::PARALLEL_SHAPING_MIN_LINES];
+        layout_in_batch(&text_system, &large)?;
+        assert_eq!(text_system.0.read().shaping_pool.started_workers(), 3);
+        drop(text_system);
         Ok(())
     }
 
