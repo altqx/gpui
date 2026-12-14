@@ -82,6 +82,7 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
+        _GTK_APPLICATION_ID,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
     }
@@ -110,6 +111,20 @@ fn normal_hints(
         .map(as_hint)
         .or_else(|| max_texture_size.map(|max| (max as i32, max as i32)));
     hints
+}
+
+fn wm_class(resource_name: Option<String>, argv0: Option<String>, class: &str) -> Vec<u8> {
+    let instance = resource_name
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            argv0.and_then(|argv0| {
+                std::path::Path::new(&argv0)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_else(|| class.to_owned());
+    [instance.as_bytes(), b"\0", class.as_bytes(), b"\0"].concat()
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -1716,12 +1731,35 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_app_id(&mut self, app_id: &str) {
-        let mut data = Vec::with_capacity(app_id.len() * 2 + 2);
-        data.extend(app_id.bytes()); // instance https://unix.stackexchange.com/a/494170
-        data.push(b'\0');
-        data.extend(app_id.bytes()); // class
-        data.push(b'\0');
+        let state = self.0.state.borrow();
+        let app_name = state.client.get_client().and_then(|client| {
+            client
+                .0
+                .try_borrow()
+                .ok()?
+                .common
+                .try_borrow()
+                .ok()?
+                .app_name
+                .clone()
+        });
+        let data = wm_class(
+            std::env::var("RESOURCE_NAME").ok(),
+            std::env::args().next(),
+            app_name.as_deref().unwrap_or(app_id),
+        );
 
+        check_reply(
+            || "X11 ChangeProperty8 for _GTK_APPLICATION_ID failed.",
+            self.0.xcb.change_property8(
+                xproto::PropMode::REPLACE,
+                self.0.x_window,
+                state.atoms._GTK_APPLICATION_ID,
+                state.atoms.UTF8_STRING,
+                app_id.as_bytes(),
+            ),
+        )
+        .log_err();
         check_reply(
             || "X11 ChangeProperty8 for WM_CLASS failed.",
             self.0.xcb.change_property8(
@@ -2196,5 +2234,30 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wm_class;
+
+    #[test]
+    fn wm_class_takes_the_icccm_instance_and_the_given_class() {
+        let class = |resource: Option<&str>, argv0: Option<&str>| {
+            wm_class(resource.map(Into::into), argv0.map(Into::into), "HikariSub")
+        };
+        assert_eq!(
+            class(None, Some("/opt/hikari/bin/hikarisub")),
+            b"hikarisub\0HikariSub\0"
+        );
+        assert_eq!(
+            class(Some("hk"), Some("/usr/bin/hikarisub")),
+            b"hk\0HikariSub\0"
+        );
+        assert_eq!(
+            class(Some(""), Some("hikarisub")),
+            b"hikarisub\0HikariSub\0"
+        );
+        assert_eq!(class(None, None), b"HikariSub\0HikariSub\0");
     }
 }
