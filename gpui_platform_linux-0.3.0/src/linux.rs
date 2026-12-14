@@ -30,6 +30,15 @@ pub(crate) use x11::*;
 
 use std::rc::Rc;
 
+/// Perf-only: `GPUI_UNCAPPED_FRAMES=1` stops pacing frames to the display (X11: `Immediate`
+/// present and a back-to-back refresh loop; Wayland: no wait for the compositor frame
+/// callback), so frame intervals measure frame cost instead of the refresh rate.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn uncapped_frames() -> bool {
+    static UNCAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNCAPPED.get_or_init(|| std::env::var_os("GPUI_UNCAPPED_FRAMES").is_some_and(|v| v == "1"))
+}
+
 use gpui::WindowingModes;
 
 /// Returns the default platform implementation for the current OS.
