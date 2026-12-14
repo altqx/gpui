@@ -109,6 +109,8 @@ use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
+use std::mem;
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -150,7 +152,14 @@ pub(crate) struct A11y {
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// What this frame emitted, in emission order, so a cached view reused by
+    /// the next frame can replay its slice of it.
+    current: A11yFrameRecord,
+    /// The record of the last frame, which cached-view ranges index into.
+    previous: A11yFrameRecord,
+    /// Whether [`Self::current`] covers a whole a11y-active frame, so the next
+    /// frame may replay ranges from it.
+    record_complete: bool,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -178,7 +187,9 @@ impl A11y {
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
-            action_listeners: FxHashMap::default(),
+            current: A11yFrameRecord::default(),
+            previous: A11yFrameRecord::default(),
+            record_complete: false,
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -225,6 +236,23 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.current.focusables.push((node_id, focus_id));
+    }
+
+    pub(crate) fn set_node_bounds(&mut self, node_id: NodeId, bounds: Bounds<Pixels>) {
+        self.node_bounds.insert(node_id, bounds);
+        self.current.bounds.push((node_id, bounds));
+    }
+
+    pub(crate) fn add_action_listener(
+        &mut self,
+        node_id: NodeId,
+        action: Action,
+        listener: A11yActionListener,
+    ) {
+        self.current
+            .action_listeners
+            .push((node_id, action, Some(listener)));
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -258,6 +286,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.current.active_descendant_claims.push(node_id);
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -274,11 +303,20 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    ///
+    /// Returns whether the previous frame's record is complete. When it is
+    /// not, cached views must re-render instead of replaying it.
+    pub(crate) fn begin_frame(&mut self) -> bool {
         self.focus_ids.clear();
         self.node_bounds.clear();
-        self.action_listeners.clear();
+        self.previous = mem::take(&mut self.current);
         self.nodes.begin_frame(self.window_title.as_ref());
+        mem::replace(&mut self.record_complete, false)
+    }
+
+    /// Marks the record as unusable after a frame drawn without a11y.
+    pub(crate) fn invalidate_record(&mut self) {
+        self.record_complete = false;
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
@@ -292,13 +330,169 @@ impl A11y {
             frame,
         );
         #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
+        {
+            self.debug.capture_node_info(&self.nodes.node_info);
+            self.current.node_info = self.nodes.node_info.clone();
+        }
+        self.current.nodes = update.nodes.clone();
+        self.record_complete = true;
         update
+    }
+
+    pub(crate) fn prepaint_index(&self) -> A11yPrepaintIndex {
+        A11yPrepaintIndex {
+            nodes: self.nodes.all_nodes.len(),
+            focusables: self.current.focusables.len(),
+            bounds: self.current.bounds.len(),
+            active_descendant_claims: self.current.active_descendant_claims.len(),
+        }
+    }
+
+    pub(crate) fn paint_index(&self) -> usize {
+        self.current.action_listeners.len()
+    }
+
+    /// Re-emits what a cached view emitted in the previous frame's
+    /// `range`, attached to the node currently on top of the stack.
+    ///
+    /// Focus and the active descendant are evaluated against `focus`, the
+    /// window's focus now, since it may have moved without the view
+    /// re-rendering.
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<A11yPrepaintIndex>,
+        focus: Option<FocusId>,
+    ) {
+        let previous = mem::take(&mut self.previous);
+        self.replay_prepaint(&previous, range, focus);
+        self.previous = previous;
+    }
+
+    fn replay_prepaint(
+        &mut self,
+        previous: &A11yFrameRecord,
+        range: Range<A11yPrepaintIndex>,
+        focus: Option<FocusId>,
+    ) {
+        let Some(nodes) = previous.nodes.get(range.start.nodes..range.end.nodes) else {
+            return;
+        };
+        let mut parents = FxHashMap::default();
+        for (id, node) in nodes {
+            for child in node.children() {
+                parents.insert(*child, *id);
+            }
+        }
+        for (id, node) in nodes {
+            if self.nodes.replay_node(*id, node, !parents.contains_key(id)) {
+                #[cfg(debug_assertions)]
+                if let Some(info) = previous.node_info.get(id) {
+                    self.nodes.record_node_info(*id, info.clone());
+                }
+            }
+        }
+
+        for (id, bounds) in slice(&previous.bounds, range.start.bounds..range.end.bounds) {
+            self.set_node_bounds(*id, *bounds);
+        }
+        for (id, focus_id) in slice(
+            &previous.focusables,
+            range.start.focusables..range.end.focusables,
+        ) {
+            self.set_focusable(*id, *focus_id);
+            if focus == Some(*focus_id) && self.nodes.has_node(*id) {
+                self.set_focus(*id);
+            }
+        }
+        for claim in slice(
+            &previous.active_descendant_claims,
+            range.start.active_descendant_claims..range.end.active_descendant_claims,
+        ) {
+            self.current.active_descendant_claims.push(*claim);
+            let Some(focused) = self.nodes.focus else {
+                continue;
+            };
+            if focused == *claim || !self.nodes.has_node(*claim) {
+                continue;
+            }
+            let mut ancestor = parents.get(claim).copied();
+            let focus_is_ancestor = loop {
+                match ancestor {
+                    Some(id) if id == focused => break true,
+                    Some(id) => ancestor = parents.get(&id).copied(),
+                    None => break self.nodes.ids_stack.contains(&focused),
+                }
+            };
+            if focus_is_ancestor {
+                self.nodes.set_active_descendant(*claim);
+            }
+        }
+    }
+
+    /// Moves the previous frame's action listeners in `range` into this frame.
+    pub(crate) fn reuse_paint(&mut self, range: Range<usize>) {
+        let Some(listeners) = self.previous.action_listeners.get_mut(range) else {
+            return;
+        };
+        for (id, action, listener) in listeners {
+            if let Some(listener) = listener.take() {
+                self.current
+                    .action_listeners
+                    .push((*id, *action, Some(listener)));
+            }
+        }
+    }
+
+    /// Takes this frame's listeners for `request` out so they can borrow the
+    /// window; hand them back with [`Self::restore_action_listeners`].
+    pub(crate) fn take_action_listeners(
+        &mut self,
+        request: &accesskit::ActionRequest,
+    ) -> Vec<(usize, A11yActionListener)> {
+        self.current
+            .action_listeners
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, (id, action, _))| *id == request.target_node && *action == request.action)
+            .filter_map(|(ix, (_, _, listener))| Some((ix, listener.take()?)))
+            .collect()
+    }
+
+    pub(crate) fn restore_action_listeners(&mut self, listeners: Vec<(usize, A11yActionListener)>) {
+        for (ix, listener) in listeners {
+            if let Some((_, _, slot @ None)) = self.current.action_listeners.get_mut(ix) {
+                *slot = Some(listener);
+            }
+        }
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+}
+
+fn slice<T>(items: &[T], range: Range<usize>) -> &[T] {
+    items.get(range).unwrap_or_default()
+}
+
+/// Lengths of the per-frame a11y record at a point in prepaint.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct A11yPrepaintIndex {
+    nodes: usize,
+    focusables: usize,
+    bounds: usize,
+    active_descendant_claims: usize,
+}
+
+#[derive(Default)]
+struct A11yFrameRecord {
+    nodes: Vec<(NodeId, accesskit::Node)>,
+    focusables: Vec<(NodeId, FocusId)>,
+    bounds: Vec<(NodeId, Bounds<Pixels>)>,
+    active_descendant_claims: Vec<NodeId>,
+    action_listeners: Vec<(NodeId, Action, Option<A11yActionListener>)>,
+    #[cfg(debug_assertions)]
+    node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -455,6 +649,20 @@ impl A11yNodeBuilder {
             parent.push_child(id);
         }
         self.all_nodes.push((id, node));
+        true
+    }
+
+    /// Re-adds a finished node from an earlier frame. A `top_level` node is
+    /// attached to the node on top of the stack; others are already listed in
+    /// a replayed parent's children.
+    fn replay_node(&mut self, id: NodeId, node: &accesskit::Node, top_level: bool) -> bool {
+        if !self.can_push(id) {
+            return false;
+        }
+        if top_level && let Some(parent) = self.nodes_stack.last_mut() {
+            parent.push_child(id);
+        }
+        self.all_nodes.push((id, node.clone()));
         true
     }
 
@@ -642,6 +850,8 @@ mod tests {
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
     use crate::FocusId;
     use accesskit::{NodeId, Role};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::{Arc, atomic::AtomicBool};
 
     fn test_node() -> accesskit::Node {
@@ -903,5 +1113,167 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    struct ReplayRoot {
+        panel: crate::Entity<ReplayPanel>,
+        status: crate::Entity<ReplayStatus>,
+    }
+
+    impl crate::Render for ReplayRoot {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{ParentElement as _, Styled as _};
+            crate::div()
+                .size_full()
+                .child(
+                    self.panel
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(crate::px(100.))),
+                )
+                .child(self.status.clone())
+        }
+    }
+
+    struct ReplayPanel {
+        focus: crate::FocusHandle,
+        renders: Rc<Cell<usize>>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl crate::Render for ReplayPanel {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{
+                InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+            };
+            self.renders.set(self.renders.get() + 1);
+            let clicks = self.clicks.clone();
+            crate::div()
+                .id("panel")
+                .role(Role::List)
+                .aria_label("panel")
+                .track_focus(&self.focus)
+                .child(
+                    crate::div()
+                        .id("item")
+                        .role(Role::ListItem)
+                        .aria_label("item")
+                        .aria_active_descendant()
+                        .on_a11y_action(accesskit::Action::Click, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        }),
+                )
+        }
+    }
+
+    struct ReplayStatus {
+        text: crate::SharedString,
+    }
+
+    impl crate::Render for ReplayStatus {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+            crate::div()
+                .id("status")
+                .role(Role::Status)
+                .aria_label(self.text.clone())
+        }
+    }
+
+    fn node_labeled(window: &crate::Window, label: &str) -> Option<(NodeId, accesskit::Node)> {
+        window
+            .a11y
+            .current
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .cloned()
+    }
+
+    #[crate::test]
+    fn cached_view_keeps_its_subtree_focus_and_actions_when_only_a_sibling_repaints(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::AppContext as _;
+
+        let renders = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| ReplayRoot {
+            panel: cx.new(|cx| ReplayPanel {
+                focus: cx.focus_handle(),
+                renders: renders.clone(),
+                clicks: clicks.clone(),
+            }),
+            status: cx.new(|_| ReplayStatus {
+                text: "idle".into(),
+            }),
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            let focus = root.read(cx).panel.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+        });
+        let renders_before = renders.get();
+        let (item, _) = cx
+            .update(|window, _| node_labeled(window, "item"))
+            .expect("item node on a full render");
+
+        cx.update(|window, cx| {
+            let status = root.read(cx).status.clone();
+            status.update(cx, |status, cx| {
+                status.text = "busy".into();
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        assert_eq!(
+            renders.get(),
+            renders_before,
+            "panel must be reused from cache"
+        );
+        cx.update(|window, _| {
+            assert!(node_labeled(window, "busy").is_some());
+            let (panel, panel_node) = node_labeled(window, "panel").expect("panel replayed");
+            assert_eq!(panel_node.children(), &[item]);
+            assert!(node_labeled(window, "item").is_some());
+            let root_children = window
+                .a11y
+                .current
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == ROOT_NODE_ID)
+                .map(|(_, node)| node.children().to_vec())
+                .expect("root node");
+            assert!(root_children.contains(&panel));
+            assert_eq!(window.a11y.focus_ids.len(), 1);
+            assert_eq!(window.a11y.nodes.focus, Some(panel));
+            assert_eq!(window.a11y.nodes.active_descendant, Some(item));
+        });
+
+        cx.update(|window, cx| {
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: item,
+                    data: None,
+                },
+                cx,
+            )
+        });
+        assert_eq!(clicks.get(), 1, "replayed action listener must run");
     }
 }
