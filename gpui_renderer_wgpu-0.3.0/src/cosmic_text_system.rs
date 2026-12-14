@@ -63,6 +63,9 @@ struct CosmicTextSystemState {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
     layouts_since_shape_cache_trim: u32,
     whole_pixel_advances: bool,
+    #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+    fontconfig_fallbacks:
+        FxHashMap<(SharedString, unicode_script::Script), Arc<[(FontId, SharedString)]>>,
 }
 
 /// Lines laid out between trims of cosmic-text's per-word shape cache; a trim drops
@@ -155,6 +158,8 @@ impl CosmicTextSystem {
             missing_glyph_sink: None,
             layouts_since_shape_cache_trim: 0,
             whole_pixel_advances: false,
+            #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+            fontconfig_fallbacks: FxHashMap::default(),
         }))
     }
 
@@ -177,6 +182,8 @@ impl CosmicTextSystem {
             missing_glyph_sink: None,
             layouts_since_shape_cache_trim: 0,
             whole_pixel_advances: false,
+            #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+            fontconfig_fallbacks: FxHashMap::default(),
         }))
     }
 }
@@ -336,6 +343,78 @@ impl CosmicTextSystemState {
         })
     }
 
+    #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+    fn with_fontconfig_fallbacks(
+        &mut self,
+        run_text: &str,
+        primary: FontId,
+        mut properties: FontMatchProperties,
+    ) -> FontMatchProperties {
+        use unicode_script::UnicodeScript as _;
+
+        let mut uncovered_scripts = SmallVec::<[unicode_script::Script; 2]>::new();
+        for ch in run_text.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                continue;
+            }
+            let covered = std::iter::once(primary)
+                .chain(
+                    properties
+                        .fallback_chain
+                        .iter()
+                        .map(|(font_id, _)| *font_id),
+                )
+                .any(|font_id| charmap_covers(&self.loaded_fonts, font_id, ch));
+            if !covered && !uncovered_scripts.contains(&ch.script()) {
+                uncovered_scripts.push(ch.script());
+            }
+        }
+        if uncovered_scripts.is_empty() {
+            return properties;
+        }
+        let mut chain = properties.fallback_chain.to_vec();
+        for script in uncovered_scripts {
+            for entry in self
+                .fontconfig_fallbacks(&properties.primary_family_name, script)
+                .iter()
+            {
+                if !chain.iter().any(|(font_id, _)| *font_id == entry.0) {
+                    chain.push(entry.clone());
+                }
+            }
+        }
+        properties.fallback_chain = chain.into();
+        properties
+    }
+
+    #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+    fn fontconfig_fallbacks(
+        &mut self,
+        family: &SharedString,
+        script: unicode_script::Script,
+    ) -> Arc<[(FontId, SharedString)]> {
+        let key = (family.clone(), script);
+        if let Some(chain) = self.fontconfig_fallbacks.get(&key) {
+            return Arc::clone(chain);
+        }
+        let mut chain = Vec::new();
+        for name in crate::fontconfig_fallback::fallback_families(family, script) {
+            if name == family.as_ref() {
+                continue;
+            }
+            let Some(font_ids) = self.load_family(&name, &FontFeatures::default(), None).ok()
+            else {
+                continue;
+            };
+            if let Some(&font_id) = font_ids.first() {
+                chain.push((font_id, SharedString::from(name)));
+            }
+        }
+        let chain: Arc<[(FontId, SharedString)]> = chain.into();
+        self.fontconfig_fallbacks.insert(key, Arc::clone(&chain));
+        chain
+    }
+
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
         for &font_id in font_ids {
             let Some(properties) = self.font_match_properties(font_id) else {
@@ -355,6 +434,8 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+        self.fontconfig_fallbacks.clear();
         self.font_system.shape_run_cache = Default::default();
         let db = self.font_system.db_mut();
         for bytes in fonts {
@@ -773,6 +854,9 @@ impl CosmicTextSystemState {
                 offs = run_end;
                 continue;
             };
+            #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+            let properties =
+                self.with_fontconfig_fallbacks(&text[offs..run_end], run.font_id, properties);
 
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties

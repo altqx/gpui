@@ -29,7 +29,10 @@ resolver = "2"
 [features]
 bench-support = ["gpui/bench-support"]
 default = []
-font-kit = ["dep:font-kit"]
+font-kit = [
+    "dep:font-kit",
+    "dep:yeslogic-fontconfig-sys",
+]
 headless = []
 test-support = ["gpui/test-support"]
 
@@ -52,6 +55,9 @@ version = "1"
 [dependencies.cosmic-text]
 version = "0.19.0"
 features = ["shape-run-cache"]
+
+[dependencies.unicode-script]
+version = "0.5"
 
 [dependencies.etagere]
 version = "0.2"
@@ -170,6 +176,10 @@ features = [
     "webgpu",
 ]
 default-features = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.yeslogic-fontconfig-sys]
+version = "6.0"
+optional = true
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies.wgpu]
 version = "31.0.1"
