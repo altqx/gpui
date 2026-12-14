@@ -727,6 +727,77 @@ impl PresentationState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NextFrame {
+    Retry,
+    Ping,
+    Park,
+}
+
+fn next_frame_after_tick(
+    frame_loop: FrameLoop,
+    redraw_requested: bool,
+    uncapped: bool,
+) -> NextFrame {
+    if frame_loop == FrameLoop::RescheduleRequested || redraw_requested {
+        if uncapped {
+            NextFrame::Ping
+        } else {
+            NextFrame::Retry
+        }
+    } else {
+        NextFrame::Park
+    }
+}
+
+fn frame_loop_after_present(current: FrameLoop, uncapped: bool) -> FrameLoop {
+    if uncapped {
+        current
+    } else {
+        FrameLoop::AwaitingCallback
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::{FrameLoop, NextFrame, frame_loop_after_present, next_frame_after_tick};
+
+    #[test]
+    fn capped_frames_wait_for_the_compositor_and_uncapped_frames_do_not() {
+        for current in [FrameLoop::Ticking, FrameLoop::RescheduleRequested] {
+            assert_eq!(
+                frame_loop_after_present(current, false),
+                FrameLoop::AwaitingCallback
+            );
+            assert_eq!(frame_loop_after_present(current, true), current);
+        }
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::RescheduleRequested, false, false),
+            NextFrame::Retry
+        );
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::Ticking, true, false),
+            NextFrame::Retry
+        );
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::Ticking, false, false),
+            NextFrame::Park
+        );
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::RescheduleRequested, false, true),
+            NextFrame::Ping
+        );
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::Ticking, true, true),
+            NextFrame::Ping
+        );
+        assert_eq!(
+            next_frame_after_tick(FrameLoop::Ticking, false, true),
+            NextFrame::Park
+        );
+    }
+}
+
 #[cfg(test)]
 mod presentation_state_tests {
     use super::PresentationState;
@@ -1011,16 +1082,25 @@ impl WaylandWindowStatePtr {
             return;
         }
 
-        if frame_loop == FrameLoop::RescheduleRequested || state.redraw_requested {
-            self.frame_loop.set(FrameLoop::RetryScheduled);
-            let surface_id = state.surface.id();
-            let client = state.client.clone();
-            drop(state);
-            client.schedule_frame_retry(&surface_id);
-            return;
+        match next_frame_after_tick(
+            frame_loop,
+            state.redraw_requested,
+            crate::linux::uncapped_frames(),
+        ) {
+            NextFrame::Retry => {
+                self.frame_loop.set(FrameLoop::RetryScheduled);
+                let surface_id = state.surface.id();
+                let client = state.client.clone();
+                drop(state);
+                client.schedule_frame_retry(&surface_id);
+            }
+            NextFrame::Ping => {
+                self.frame_loop.set(FrameLoop::Scheduled);
+                drop(state);
+                self.frame_ping.ping();
+            }
+            NextFrame::Park => self.frame_loop.set(FrameLoop::Parked),
         }
-
-        self.frame_loop.set(FrameLoop::Parked);
     }
 
     pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
@@ -2102,7 +2182,10 @@ impl PlatformWindow for WaylandWindow {
         }
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            self.0.frame_loop.set(frame_loop_after_present(
+                self.0.frame_loop.get(),
+                crate::linux::uncapped_frames(),
+            ));
         } else {
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
