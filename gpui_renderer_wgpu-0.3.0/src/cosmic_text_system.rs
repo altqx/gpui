@@ -822,8 +822,15 @@ impl CosmicTextSystemState {
             )
         });
 
+        // cosmic-text lists a right-to-left run's glyphs in logical order; gpui lays glyphs out
+        // left to right.
+        let mut glyphs_in_visual_order: SmallVec<[_; 64]> = layout.glyphs.iter().collect();
+        if !glyphs_in_visual_order.is_sorted_by(|a, b| a.x <= b.x) {
+            glyphs_in_visual_order.sort_by(|a, b| a.x.total_cmp(&b.x));
+        }
+
         let mut runs: Vec<ShapedRun> = Vec::new();
-        for glyph in &layout.glyphs {
+        for glyph in glyphs_in_visual_order {
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id {
@@ -1618,6 +1625,68 @@ mod tests {
             font_id,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
+    }
+
+    #[test]
+    fn right_to_left_runs_are_laid_out_left_to_right_and_wrap_inside_the_width() -> Result<()> {
+        let platform_text_system = Arc::new(text_system()?);
+        for text in [
+            "\u{200f}\u{202e}[Open a subtitle file to start editing.]\u{202c}\u{200f}",
+            "a \u{202e}bc de\u{202c} f",
+        ] {
+            let layout = layout_text(&platform_text_system, text)?;
+            let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+            assert!(
+                glyphs
+                    .windows(2)
+                    .all(|pair| pair[0].position.x <= pair[1].position.x),
+                "{text:?}"
+            );
+            assert!(
+                glyphs.windows(2).any(|pair| pair[0].index > pair[1].index),
+                "{text:?}"
+            );
+        }
+
+        let text_system = gpui::TextSystem::new(platform_text_system);
+        let window_text_system = gpui::WindowTextSystem::new(Arc::new(text_system));
+        let text: SharedString =
+            "\u{200f}\u{202e}[Open a subtitle file to start editing.]\u{202c}\u{200f}".into();
+        let runs = [gpui::TextRun {
+            len: text.len(),
+            font: gpui::font("IBM Plex Sans"),
+            ..Default::default()
+        }];
+        let font_size = gpui::px(14.0);
+        let full_width = window_text_system
+            .shape_line(text.clone(), font_size, &runs, None)
+            .width;
+        let wrap_width = full_width * 0.6;
+        let lines =
+            window_text_system.shape_text(text, font_size, &runs, Some(wrap_width), None)?;
+        let wrapped = &lines[0];
+        let boundary_xs = wrapped
+            .wrap_boundaries()
+            .iter()
+            .map(|boundary| {
+                wrapped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix]
+                    .position
+                    .x
+            })
+            .collect_vec();
+        let line_starts = std::iter::once(Pixels::ZERO).chain(boundary_xs.iter().copied());
+        let line_ends = boundary_xs
+            .iter()
+            .copied()
+            .chain(std::iter::once(wrapped.unwrapped_layout.width));
+        assert!(!boundary_xs.is_empty());
+        for (start, end) in line_starts.zip(line_ends) {
+            assert!(
+                end - start <= wrap_width,
+                "{start:?}..{end:?} wider than {wrap_width:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
