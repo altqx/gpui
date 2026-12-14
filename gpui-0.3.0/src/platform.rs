@@ -1684,6 +1684,9 @@ pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
+    /// Rounds every shaped glyph advance and horizontal offset to a whole pixel in later
+    /// layouts, like Qt's text engine when the font engine has no subpixel positioning.
+    fn set_whole_pixel_advances(&self, _enabled: bool) {}
     /// Get all available font names.
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
