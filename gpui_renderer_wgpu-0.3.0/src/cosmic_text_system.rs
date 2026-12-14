@@ -1628,8 +1628,8 @@ mod tests {
     }
 
     #[test]
-    fn right_to_left_runs_are_laid_out_left_to_right_and_wrap_inside_the_width() -> Result<()> {
-        let platform_text_system = Arc::new(text_system()?);
+    fn right_to_left_runs_are_laid_out_left_to_right() -> Result<()> {
+        let platform_text_system = text_system()?;
         for text in [
             "\u{200f}\u{202e}[Open a subtitle file to start editing.]\u{202c}\u{200f}",
             "a \u{202e}bc de\u{202c} f",
@@ -1647,46 +1647,102 @@ mod tests {
                 "{text:?}"
             );
         }
+        Ok(())
+    }
 
-        let text_system = gpui::TextSystem::new(platform_text_system);
-        let window_text_system = gpui::WindowTextSystem::new(Arc::new(text_system));
-        let text: SharedString =
-            "\u{200f}\u{202e}[Open a subtitle file to start editing.]\u{202c}\u{200f}".into();
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font("IBM Plex Sans"),
-            ..Default::default()
-        }];
-        let font_size = gpui::px(14.0);
-        let full_width = window_text_system
-            .shape_line(text.clone(), font_size, &runs, None)
-            .width;
-        let wrap_width = full_width * 0.6;
-        let lines =
-            window_text_system.shape_text(text, font_size, &runs, Some(wrap_width), None)?;
-        let wrapped = &lines[0];
-        let boundary_xs = wrapped
-            .wrap_boundaries()
-            .iter()
-            .map(|boundary| {
-                wrapped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix]
-                    .position
-                    .x
-            })
-            .collect_vec();
-        let line_starts = std::iter::once(Pixels::ZERO).chain(boundary_xs.iter().copied());
-        let line_ends = boundary_xs
-            .iter()
-            .copied()
-            .chain(std::iter::once(wrapped.unwrapped_layout.width));
-        assert!(!boundary_xs.is_empty());
-        for (start, end) in line_starts.zip(line_ends) {
-            assert!(
-                end - start <= wrap_width,
-                "{start:?}..{end:?} wider than {wrap_width:?}"
-            );
+    struct QtRow {
+        range: Range<usize>,
+        words_left_to_right: &'static [usize],
+    }
+
+    struct QtCase {
+        name: &'static str,
+        text: &'static str,
+        width: f32,
+        rows: &'static [QtRow],
+    }
+
+    const QT_BIDI_ROWS: &[QtCase] = include!("../../gpui/test_fonts/qt_bidi_rows.rs");
+
+    #[test]
+    fn wrapped_bidi_paragraphs_break_and_order_rows_like_qt() -> Result<()> {
+        let platform_text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        platform_text_system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestHebrewSubset.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestArabicSubset.ttf"
+            )),
+        ])?;
+        let text_system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(
+            platform_text_system,
+        ))));
+        let font = gpui::Font {
+            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+                "Noto Sans Hebrew".into(),
+                "Noto Sans Arabic".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        };
+
+        for case in QT_BIDI_ROWS {
+            let runs = [gpui::TextRun {
+                len: case.text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            let lines = text_system.shape_text(
+                case.text.into(),
+                gpui::px(16.),
+                &runs,
+                Some(gpui::px(case.width)),
+                None,
+            )?;
+            let rows = lines[0].bidi_rows().context(case.name)?;
+            let actual = rows
+                .iter()
+                .map(|row| (row.range.clone(), words_left_to_right(case.text, row)))
+                .collect_vec();
+            let expected = case
+                .rows
+                .iter()
+                .map(|row| (row.range.clone(), row.words_left_to_right.to_vec()))
+                .collect_vec();
+            assert_eq!(actual, expected, "{}", case.name);
         }
         Ok(())
+    }
+
+    fn words_left_to_right(text: &str, row: &gpui::BidiRow) -> Vec<usize> {
+        let mut words = Vec::new();
+        let mut word_start = None;
+        for (offset, character) in text[row.range.clone()]
+            .char_indices()
+            .map(|(offset, character)| (row.range.start + offset, Some(character)))
+            .chain([(row.range.end, None)])
+        {
+            match (character, word_start) {
+                (Some(' ') | None, Some(start)) => {
+                    let carets = (start..=offset)
+                        .filter(|index| text.is_char_boundary(*index))
+                        .map(|index| f32::from(row.x_for_index(index)))
+                        .collect_vec();
+                    let left = carets.iter().copied().fold(f32::INFINITY, f32::min);
+                    let right = carets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    if right > left {
+                        words.push(((left + right) / 2., start));
+                    }
+                    word_start = None;
+                }
+                (Some(' ') | None, None) => {}
+                (Some(_), None) => word_start = Some(offset),
+                (Some(_), Some(_)) => {}
+            }
+        }
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        words.into_iter().map(|(_, start)| start).collect()
     }
 
     #[test]

@@ -543,6 +543,11 @@ version = "2.0.12"
 [dependencies.tiny-skia-path]
 version = "0.12"
 
+[dependencies.unicode-bidi]
+version = "0.3.18"
+features = ["hardcoded-data"]
+default-features = false
+
 [dependencies.unicode-segmentation]
 version = "1.10"
 

@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use super::LineWrapper;
+use super::{BidiRow, LineWrapper, bidi_wrap};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -482,6 +482,8 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    pub(crate) bidi_rows: Option<SmallVec<[BidiRow; 2]>>,
 }
 
 /// A boundary at which a line was wrapped
@@ -530,6 +532,13 @@ impl WrappedLineLayout {
         &self.wrap_boundaries
     }
 
+    /// The rows of a wrapped paragraph that contains right-to-left text, each broken in logical
+    /// order and laid out in visual order like Qt. `None` when the text has no right-to-left
+    /// characters or was not wrapped.
+    pub fn bidi_rows(&self) -> Option<&[BidiRow]> {
+        self.bidi_rows.as_deref()
+    }
+
     /// The font size of this layout
     pub fn font_size(&self) -> Pixels {
         self.unwrapped_layout.font_size
@@ -571,6 +580,12 @@ impl WrappedLineLayout {
         closest: bool,
     ) -> Result<usize, usize> {
         let wrapped_line_ix = (position.y / line_height) as usize;
+        if let Some(rows) = &self.bidi_rows {
+            let Some(row) = rows.get(wrapped_line_ix) else {
+                return Err(0);
+            };
+            return row.index_for_x(position.x, closest);
+        }
 
         let wrapped_line_start_index;
         let wrapped_line_start_x;
@@ -624,6 +639,13 @@ impl WrappedLineLayout {
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if let Some(rows) = &self.bidi_rows {
+            let (row_ix, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.range.start <= index && index <= row.range.end)?;
+            return Some(point(row.x_for_index(index), line_height * row_ix as f32));
+        }
         let mut line_start_ix = 0;
         let line_end_indices = self
             .wrap_boundaries
@@ -836,20 +858,40 @@ impl LineLayoutCache {
             drop(state);
             let text = SharedString::from(text);
             let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
-                    text.as_ref(),
-                    wrap_width,
-                    max_lines,
-                    &mut self.wrap_scratch.borrow_mut(),
-                )
-            } else {
-                SmallVec::new()
+            let (unwrapped_layout, wrap_boundaries, bidi_rows) = match wrap_width {
+                Some(wrap_width) if bidi_wrap::has_right_to_left(&text) => {
+                    let wrapped = bidi_wrap::wrap(&text, &unwrapped_layout, wrap_width, max_lines);
+                    if wrapped.rows.len() > 1 {
+                        (
+                            Arc::new(wrapped.layout),
+                            wrapped.wrap_boundaries,
+                            Some(wrapped.rows),
+                        )
+                    } else {
+                        let row = bidi_wrap::single_row(&text, &unwrapped_layout);
+                        (
+                            unwrapped_layout,
+                            SmallVec::new(),
+                            Some([row].into_iter().collect()),
+                        )
+                    }
+                }
+                Some(wrap_width) => {
+                    let wrap_boundaries = unwrapped_layout.compute_wrap_boundaries(
+                        text.as_ref(),
+                        wrap_width,
+                        max_lines,
+                        &mut self.wrap_scratch.borrow_mut(),
+                    );
+                    (unwrapped_layout, wrap_boundaries, None)
+                }
+                None => (unwrapped_layout, SmallVec::new(), None),
             };
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
+                bidi_rows,
             });
             let key = Arc::new(CacheKey {
                 text,
