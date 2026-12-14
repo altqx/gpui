@@ -2145,6 +2145,16 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn capture_frame(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReadback> {
+        let readback = self
+            .borrow_mut()
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?
+            .capture_frame(scene)?;
+        Ok(Box::new(move || readback.wait()))
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;

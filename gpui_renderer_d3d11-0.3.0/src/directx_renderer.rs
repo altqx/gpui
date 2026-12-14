@@ -16,7 +16,6 @@ use gpui::{
     WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
-#[cfg(any(feature = "test-support", feature = "headless"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -545,7 +544,6 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    #[cfg(any(feature = "test-support", feature = "headless"))]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,

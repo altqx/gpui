@@ -3549,6 +3549,19 @@ impl Window {
         self.platform_window.insets()
     }
 
+    /// The most recently drawn frame, re-rendered offscreen and read back as RGBA8 at device-pixel
+    /// size. These are the window's own pixels: no platform screen grab or permission prompt, and
+    /// no decorations drawn by the OS. Fails on platforms without a capture path.
+    pub fn capture_frame(&self, cx: &App) -> Task<anyhow::Result<image::RgbaImage>> {
+        match self
+            .platform_window
+            .capture_frame(&self.rendered_frame.scene)
+        {
+            Ok(readback) => cx.background_executor().spawn(async move { readback() }),
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.

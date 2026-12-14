@@ -27,11 +27,8 @@ repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
 
 [features]
-headless = ["dep:image"]
-test-support = [
-    "gpui/test-support",
-    "dep:image",
-]
+headless = []
+test-support = ["gpui/test-support"]
 
 [lib]
 name = "gpui_renderer_d3d11"
@@ -72,7 +69,6 @@ features = [
     "tiff",
     "webp",
 ]
-optional = true
 default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.itertools]

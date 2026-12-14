@@ -61,7 +61,6 @@ mod unavailable {
             match *self {}
         }
 
-        #[cfg(feature = "test-support")]
         pub(crate) fn render_to_image(
             &mut self,
             _scene: &Scene,

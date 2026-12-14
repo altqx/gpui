@@ -7,6 +7,8 @@ pub use cosmic_text_system::*;
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;
+#[cfg(not(target_family = "wasm"))]
+pub use wgpu_renderer::TextureReadback;
 #[cfg(all(
     not(target_family = "wasm"),
     any(test, feature = "bench-support", feature = "test-support", feature = "headless")

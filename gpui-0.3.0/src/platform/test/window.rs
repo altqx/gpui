@@ -740,6 +740,11 @@ impl PlatformWindow for TestWindow {
         Some(self)
     }
 
+    fn capture_frame(&self, scene: &Scene) -> anyhow::Result<crate::FrameReadback> {
+        let image = self.render_to_image(scene)?;
+        Ok(Box::new(move || Ok(image)))
+    }
+
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
         unimplemented!()

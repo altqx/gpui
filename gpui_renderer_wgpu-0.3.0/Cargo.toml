@@ -27,17 +27,11 @@ repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
 
 [features]
-bench-support = [
-    "gpui/bench-support",
-    "dep:image",
-]
+bench-support = ["gpui/bench-support"]
 default = []
 font-kit = ["dep:font-kit"]
-headless = ["dep:image"]
-test-support = [
-    "gpui/test-support",
-    "dep:image",
-]
+headless = []
+test-support = ["gpui/test-support"]
 
 [lib]
 name = "gpui_renderer_wgpu"
@@ -96,7 +90,6 @@ features = [
     "tiff",
     "webp",
 ]
-optional = true
 default-features = false
 
 [dependencies.itertools]

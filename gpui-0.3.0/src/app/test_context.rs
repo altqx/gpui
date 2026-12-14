@@ -180,6 +180,32 @@ impl TestAppContext {
         )
     }
 
+    /// Creates a test context whose windows draw through the renderers `factory` makes, so
+    /// [`Window::capture_frame`] reads back real pixels.
+    pub fn build_with_headless_renderer(
+        dispatcher: TestDispatcher,
+        fn_name: Option<&'static str>,
+        platform_text_system: Arc<dyn PlatformTextSystem>,
+        factory: Box<dyn Fn() -> Result<Option<Box<dyn crate::PlatformHeadlessRenderer>>>>,
+    ) -> Self {
+        let arc_dispatcher = Arc::new(dispatcher.clone());
+        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let platform = TestPlatform::with_platform(
+            background_executor.clone(),
+            foreground_executor.clone(),
+            platform_text_system,
+            Some(factory),
+        );
+        Self::build_with_platform(
+            dispatcher,
+            fn_name,
+            background_executor,
+            foreground_executor,
+            platform,
+        )
+    }
+
     fn build_with_platform(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,

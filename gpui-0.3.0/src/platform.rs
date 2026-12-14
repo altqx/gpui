@@ -53,7 +53,6 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
@@ -1552,7 +1551,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Renders `scene` offscreen at the window's drawable size and submits its readback.
+    /// The returned [`FrameReadback`] waits for the GPU and may run on any thread.
+    fn capture_frame(&self, _scene: &Scene) -> Result<FrameReadback> {
+        anyhow::bail!("frame capture is not supported on this platform")
+    }
 }
+
+/// Finishes a [`PlatformWindow::capture_frame`] readback: an RGBA8 image at device-pixel size.
+pub type FrameReadback = Box<dyn FnOnce() -> Result<RgbaImage> + Send>;
 
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

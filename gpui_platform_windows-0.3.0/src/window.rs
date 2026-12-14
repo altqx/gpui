@@ -1067,6 +1067,15 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn capture_frame(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReadback> {
+        let image = self
+            .state
+            .renderer
+            .borrow_mut()
+            .render_to_image(scene, self.state.background_appearance.get())?;
+        Ok(Box::new(move || Ok(image)))
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state
