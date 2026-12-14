@@ -1059,6 +1059,13 @@ impl TextLayout {
         let mut accumulator = String::new();
 
         for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
+            if let Some(rows) = wrapped.layout.bidi_rows() {
+                for row in rows {
+                    accumulator.push_str(&wrapped.text[row.range.clone()]);
+                    accumulator.push('\n');
+                }
+                continue;
+            }
             let mut seen = 0;
             for boundary in wrapped.layout.wrap_boundaries.iter() {
                 let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
