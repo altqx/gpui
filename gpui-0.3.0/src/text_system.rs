@@ -616,8 +616,8 @@ impl TextSystem {
                 let font_id = self
                     .fallback_font_stack
                     .iter()
-                    .find_map(&mut lookup_font)
-                    .or_else(|| self.installed_text_font(&mut lookup_font));
+                    .find_map(|fallback| lookup_font(&font.with_family(fallback.family.clone())))
+                    .or_else(|| self.installed_text_font(font, &mut lookup_font));
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -641,15 +641,17 @@ impl TextSystem {
         })
     }
 
-    /// The first installed family that loads and draws `a`, preferring families named "Sans".
+    /// The first installed family that loads and draws `a` in `requested`'s weight and style,
+    /// preferring families named "Sans".
     fn installed_text_font(
         &self,
+        requested: &Font,
         lookup_font: &mut impl FnMut(&Font) -> Option<FontId>,
     ) -> Option<FontId> {
         let mut families = self.platform_text_system.all_font_names();
         families.sort_by_key(|family| !family.contains("Sans"));
         families.into_iter().find_map(|family| {
-            let font_id = lookup_font(&font(family))?;
+            let font_id = lookup_font(&requested.with_family(family.into()))?;
             self.platform_text_system
                 .glyph_for_char(font_id, 'a')
                 .map(|_| font_id)
@@ -1314,6 +1316,13 @@ impl Font {
         self.style = FontStyle::Italic;
         self
     }
+
+    fn with_family(&self, family: SharedString) -> Self {
+        Self {
+            family,
+            ..self.clone()
+        }
+    }
 }
 
 /// A struct for storing font metrics.
@@ -1445,13 +1454,23 @@ pub(crate) mod font_resolution_tests {
             let mut font_ids = text_system.font_ids_by_font.write();
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
-                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(
+                    requested.with_family(fallback.family.clone()),
+                    missing.clone(),
+                );
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(7)));
+            font_ids.insert(
+                font("Arial").bold().italic(),
+                CachedFont::Direct(FontId(42)),
+            );
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        assert_eq!(
+            text_system.get_font_for_id(FontId(42)),
+            Some(font("Arial").bold().italic())
+        );
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
