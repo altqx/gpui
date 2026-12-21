@@ -995,6 +995,7 @@ impl Drop for X11Window {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum WmHintPropertyState {
     Remove = 0,
     Add = 1,
@@ -1097,8 +1098,15 @@ impl X11Window {
             )?;
             let mut atoms: Vec<u32> = reply.value32().into_iter().flatten().collect();
             let none: u32 = xproto::AtomEnum::NONE.into();
-            for prop in [prop1, prop2] {
-                if prop != none && !atoms.contains(&prop) {
+            for prop in [prop1, prop2].into_iter().filter(|prop| *prop != none) {
+                let present = atoms.contains(&prop);
+                let keep = match wm_hint_property_state {
+                    WmHintPropertyState::Add => true,
+                    WmHintPropertyState::Remove => false,
+                    WmHintPropertyState::Toggle => !present,
+                };
+                atoms.retain(|atom| *atom != prop);
+                if keep {
                     atoms.push(prop);
                 }
             }
@@ -1999,6 +2007,21 @@ impl PlatformWindow for X11Window {
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
             WmHintPropertyState::Toggle,
+            state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        )
+        .log_err();
+    }
+
+    fn set_maximized(&self, maximized: bool) {
+        let state = self.0.state.borrow();
+        self.set_wm_hints(
+            || "X11 SendEvent to set the maximized state failed.",
+            if maximized {
+                WmHintPropertyState::Add
+            } else {
+                WmHintPropertyState::Remove
+            },
             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
         )

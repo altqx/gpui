@@ -1351,6 +1351,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
     fn zoom(&self);
+    /// Maximizes or restores the window, whatever its current state.
+    fn set_maximized(&self, maximized: bool) {
+        if self.is_maximized() != maximized {
+            self.zoom();
+        }
+    }
     fn toggle_fullscreen(&self);
     /// Enters full screen on `display`, or leaves it when the window is already full screen there.
     fn toggle_fullscreen_on(&self, _display: DisplayId) {

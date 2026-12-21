@@ -2117,6 +2117,17 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn set_maximized(&self, maximized: bool) {
+        let state = self.borrow();
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            if maximized {
+                toplevel.set_maximized();
+            } else {
+                toplevel.unset_maximized();
+            }
+        }
+    }
+
     fn toggle_fullscreen(&self) {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {

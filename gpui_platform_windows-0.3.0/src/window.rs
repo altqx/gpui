@@ -1025,6 +1025,24 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
+    fn set_maximized(&self, maximized: bool) {
+        // SAFETY: `hwnd` is this window's handle, alive while `self` is.
+        if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
+            let command = if maximized { SW_MAXIMIZE } else { SW_RESTORE };
+            // SAFETY: `hwnd` is this window's handle, alive while `self` is.
+            unsafe { ShowWindowAsync(self.inner.hwnd, command) }
+                .ok()
+                .log_err();
+        } else if let Some(mut status) = self.state.initial_placement.take() {
+            status.state = if maximized {
+                WindowOpenState::Maximized
+            } else {
+                WindowOpenState::Windowed
+            };
+            self.state.initial_placement.set(Some(status));
+        }
+    }
+
     fn toggle_fullscreen(&self) {
         if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
             self.inner.toggle_fullscreen();

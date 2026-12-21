@@ -3751,6 +3751,11 @@ impl Window {
         self.platform_window.zoom();
     }
 
+    /// Maximize or restore the window, whatever its current state.
+    pub fn set_maximized(&self, maximized: bool) {
+        self.platform_window.set_maximized(maximized);
+    }
+
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
         self.platform_window.show_window_menu(position)
