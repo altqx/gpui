@@ -4,7 +4,7 @@ use std::{
 };
 
 use fontconfig_sys::{
-    FcCharSet, FcCharSetHasChar, FcConfig, FcConfigSubstitute, FcDefaultSubstitute,
+    FcCharSet, FcCharSetHasChar, FcConfig, FcConfigSubstitute, FcDefaultSubstitute, FcFontMatch,
     FcFontSetDestroy, FcFontSort, FcLangSetAdd, FcLangSetCreate, FcLangSetDestroy, FcMatchPattern,
     FcPattern, FcPatternAddInteger, FcPatternAddLangSet, FcPatternAddString, FcPatternCreate,
     FcPatternDestroy, FcPatternGetCharSet, FcPatternGetString, FcResultMatch,
@@ -23,6 +23,37 @@ pub(crate) fn fallback_families(family: &str, script: Script) -> Vec<String> {
         return Vec::new();
     };
     sorted_families_covering(ptr::null_mut(), &family, language, sample)
+}
+
+/// The family fontconfig matches for a `family` that isn't installed, which is the face Qt draws.
+pub(crate) fn matched_family(family: &str) -> Option<String> {
+    best_match_family(ptr::null_mut(), &CString::new(family).ok()?)
+}
+
+fn best_match_family(config: *mut FcConfig, family: &CStr) -> Option<String> {
+    // SAFETY: `config` is null (the current configuration) or a live configuration; both
+    // patterns are checked for null and destroyed once, and the family string is copied before
+    // the matched pattern holding it is destroyed.
+    unsafe {
+        let pattern = FcPatternCreate();
+        if pattern.is_null() {
+            return None;
+        }
+        FcPatternAddString(pattern, FC_FAMILY.as_ptr(), family.as_ptr().cast());
+        FcConfigSubstitute(config, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+        let mut result = 0;
+        let font = FcFontMatch(config, pattern, &mut result);
+        FcPatternDestroy(pattern);
+        if font.is_null() {
+            return None;
+        }
+        let mut name = ptr::null_mut();
+        let matched = (FcPatternGetString(font, FC_FAMILY.as_ptr(), 0, &mut name) == FcResultMatch)
+            .then(|| CStr::from_ptr(name.cast()).to_string_lossy().into_owned());
+        FcPatternDestroy(font);
+        matched
+    }
 }
 
 /// Qt's `specialLanguages` in qfontconfigdatabase.cpp; Han takes the user's default language.
@@ -152,5 +183,26 @@ mod tests {
                 Vec::<String>::new()
             ]
         );
+    }
+
+    #[test]
+    fn a_missing_family_matches_an_installed_one() {
+        let test_fonts =
+            CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../gpui/test_fonts")).unwrap();
+        // SAFETY: the configuration is created, filled from a valid directory path and
+        // destroyed after its last use.
+        let (missing, installed) = unsafe {
+            let config = FcConfigCreate();
+            assert!(!config.is_null());
+            assert_ne!(FcConfigAppFontAddDir(config, test_fonts.as_ptr().cast()), 0);
+            let matched = (
+                best_match_family(config, c"No Such Family"),
+                best_match_family(config, c"GpuiTestHebrew"),
+            );
+            FcConfigDestroy(config);
+            matched
+        };
+        assert!(missing.is_some_and(|family| family != "No Such Family"));
+        assert_eq!(installed.as_deref(), Some("GpuiTestHebrew"));
     }
 }
