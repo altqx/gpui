@@ -327,6 +327,7 @@ pub struct X11WindowState {
     maximized_vertical: bool,
     maximized_horizontal: bool,
     hidden: bool,
+    mapped: bool,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
@@ -926,6 +927,7 @@ impl X11WindowState {
                 maximized_vertical: false,
                 maximized_horizontal: false,
                 hidden: false,
+                mapped: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1053,6 +1055,39 @@ impl X11Window {
         prop2: u32,
     ) -> anyhow::Result<()> {
         let state = self.0.state.borrow();
+        if !state.mapped {
+            // EWMH defines _NET_WM_STATE ClientMessages only for mapped windows.
+            let reply = get_reply(
+                || "X11 GetProperty for _NET_WM_STATE failed.",
+                self.0.xcb.get_property(
+                    false,
+                    self.0.x_window,
+                    state.atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    0,
+                    u32::MAX,
+                ),
+            )?;
+            let mut atoms: Vec<u32> = reply.value32().into_iter().flatten().collect();
+            let none: u32 = xproto::AtomEnum::NONE.into();
+            for prop in [prop1, prop2] {
+                if prop != none && !atoms.contains(&prop) {
+                    atoms.push(prop);
+                }
+            }
+            check_reply(
+                failure_context,
+                self.0.xcb.change_property32(
+                    xproto::PropMode::REPLACE,
+                    self.0.x_window,
+                    state.atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    &atoms,
+                ),
+            )?;
+            xcb_flush(&self.0.xcb);
+            return Ok(());
+        }
         let message = ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -1821,6 +1856,7 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
+        self.0.state.borrow_mut().mapped = true;
         Ok(())
     }
 
