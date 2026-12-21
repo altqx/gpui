@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
@@ -996,12 +996,36 @@ impl Drop for X11Window {
 }
 
 enum WmHintPropertyState {
-    // Remove = 0,
-    // Add = 1,
+    Remove = 0,
+    Add = 1,
     Toggle = 2,
 }
 
 impl X11Window {
+    fn move_to(&self, origin: Point<Pixels>) {
+        let mut state = self.0.state.borrow_mut();
+        let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
+        let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
+        state.explicit_position = true;
+        state.hint_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
+        check_reply(
+            || "X11 change of WM_SIZE_HINTS failed",
+            state
+                .normal_hints()
+                .set_normal_hints(&*self.0.xcb, self.0.x_window),
+        )
+        .log_err();
+        check_reply(
+            || format!("X11 ConfigureWindow failed. x: {x}, y: {y}"),
+            self.0.xcb.configure_window(
+                self.0.x_window,
+                &xproto::ConfigureWindowAux::new().x(x).y(y),
+            ),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
     pub fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
@@ -1654,27 +1678,56 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_position(&mut self, origin: Point<Pixels>) {
-        let mut state = self.0.state.borrow_mut();
-        let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
-        let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
-        state.explicit_position = true;
-        state.hint_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
-        check_reply(
-            || "X11 change of WM_SIZE_HINTS failed",
-            state
-                .normal_hints()
-                .set_normal_hints(&*self.0.xcb, self.0.x_window),
+        self.move_to(origin);
+    }
+
+    fn toggle_fullscreen_on(&self, display: DisplayId) {
+        let (target, on_target, fullscreen, atom) = {
+            let state = self.0.state.borrow();
+            let target = X11Display::monitors(
+                &self.0.xcb,
+                state.scale_factor,
+                X11Display::screen_index(display),
+            )
+            .log_err()
+            .and_then(|monitors| monitors.into_iter().find(|monitor| monitor.id() == display));
+            let current = X11Display::containing(
+                &self.0.xcb,
+                state.scale_factor,
+                state.x_screen_index,
+                state.bounds.center(),
+            )
+            .ok()
+            .map(|monitor| monitor.id());
+            (
+                target,
+                current == Some(display),
+                state.fullscreen,
+                state.atoms._NET_WM_STATE_FULLSCREEN,
+            )
+        };
+        let Some(target) = target.filter(|_| !(fullscreen && on_target)) else {
+            self.toggle_fullscreen();
+            return;
+        };
+        let none = xproto::AtomEnum::NONE.into();
+        if fullscreen {
+            self.set_wm_hints(
+                || "X11 SendEvent to leave full screen failed.",
+                WmHintPropertyState::Remove,
+                atom,
+                none,
+            )
+            .log_err();
+        }
+        self.move_to(target.bounds().origin);
+        self.set_wm_hints(
+            || "X11 SendEvent to fullscreen a window failed.",
+            WmHintPropertyState::Add,
+            atom,
+            none,
         )
         .log_err();
-        check_reply(
-            || format!("X11 ConfigureWindow failed. x: {x}, y: {y}"),
-            self.0.xcb.configure_window(
-                self.0.x_window,
-                &xproto::ConfigureWindowAux::new().x(x).y(y),
-            ),
-        )
-        .log_err();
-        xcb_flush(&self.0.xcb);
     }
 
     fn scale_factor(&self) -> f32 {

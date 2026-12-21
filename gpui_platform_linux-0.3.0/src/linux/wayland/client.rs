@@ -102,7 +102,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DisplayId, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
@@ -561,6 +561,14 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    pub(crate) fn wl_output(&self, display_id: DisplayId) -> Option<wl_output::WlOutput> {
+        let target_protocol_id: u64 = display_id.into();
+        self.wl_outputs
+            .iter()
+            .find(|(id, _)| id.protocol_id() as u64 == target_protocol_id)
+            .map(|(_, output)| output.clone())
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -1353,14 +1361,9 @@ impl WaylandConnection {
             ),
         };
 
-        let target_output = params.display_id.and_then(|display_id| {
-            let target_protocol_id: u64 = display_id.into();
-            state
-                .wl_outputs
-                .iter()
-                .find(|(id, _)| id.protocol_id() as u64 == target_protocol_id)
-                .map(|(_, output)| output.clone())
-        });
+        let target_output = params
+            .display_id
+            .and_then(|display_id| state.wl_output(display_id));
 
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();

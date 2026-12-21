@@ -7793,6 +7793,11 @@ impl Window {
         self.platform_window.toggle_fullscreen();
     }
 
+    /// Enter full screen on the given display, or leave it when the window is already full screen there.
+    pub fn toggle_fullscreen_on(&self, display: DisplayId) {
+        self.platform_window.toggle_fullscreen_on(display);
+    }
+
     /// Toggle simple (borderless) fullscreen, where the window covers the entire
     /// screen including the menu bar and, on notched displays, the area around the
     /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window

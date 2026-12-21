@@ -36,12 +36,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, DisplayId,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -130,6 +130,7 @@ pub struct WaylandWindowState {
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
+    fullscreen_output: Option<wl_output::WlOutput>,
     maximized: bool,
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
     visibility: WindowVisibility,
@@ -576,6 +577,7 @@ impl WaylandWindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
+        fullscreen_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<Self> {
         let mut bounds = options.bounds;
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
@@ -647,6 +649,7 @@ impl WaylandWindowState {
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
+            fullscreen_output,
             maximized: false,
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
@@ -969,7 +972,7 @@ impl WaylandWindow {
             &params,
             parent.clone(),
             popup_grab,
-            target_output,
+            target_output.clone(),
         )?;
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
@@ -995,6 +998,7 @@ impl WaylandWindow {
                 compositor_gpu,
                 params,
                 parent,
+                target_output,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
@@ -2117,9 +2121,31 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.fullscreen {
-                toplevel.set_fullscreen(None);
+                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
             } else {
                 toplevel.unset_fullscreen();
+            }
+        }
+    }
+
+    fn toggle_fullscreen_on(&self, display: DisplayId) {
+        let output = self
+            .borrow()
+            .client
+            .try_get_client()
+            .and_then(|client| client.borrow().wl_output(display));
+        let mut state = self.borrow_mut();
+        let on_target = state.fullscreen
+            && output.as_ref().map(|output| output.id())
+                == state.fullscreen_output.as_ref().map(|output| output.id());
+        if output.is_some() {
+            state.fullscreen_output = output;
+        }
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            if on_target {
+                toplevel.unset_fullscreen();
+            } else {
+                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
             }
         }
     }

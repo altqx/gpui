@@ -1352,6 +1352,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
+    /// Enters full screen on `display`, or leaves it when the window is already full screen there.
+    fn toggle_fullscreen_on(&self, _display: DisplayId) {
+        self.toggle_fullscreen();
+    }
     fn is_fullscreen(&self) -> bool;
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
