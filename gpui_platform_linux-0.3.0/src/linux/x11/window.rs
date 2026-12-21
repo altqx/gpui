@@ -329,6 +329,8 @@ pub struct X11WindowState {
     maximized_horizontal: bool,
     hidden: bool,
     mapped: bool,
+    override_redirect: bool,
+    focus_on_map: bool,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
@@ -931,6 +933,8 @@ impl X11WindowState {
                 maximized_horizontal: false,
                 hidden: false,
                 mapped: false,
+                override_redirect: params.kind == WindowKind::PopUp,
+                focus_on_map: params.focus && params.kind == WindowKind::PopUp,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1003,6 +1007,18 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
+    fn take_input_focus(&self) {
+        check_reply(
+            || "X11 SetInputFocus failed",
+            self.0.xcb.set_input_focus(
+                xproto::InputFocus::PARENT,
+                self.0.x_window,
+                xproto::Time::CURRENT_TIME,
+            ),
+        )
+        .log_err();
+    }
+
     fn move_to(&self, origin: Point<Pixels>) {
         let mut state = self.0.state.borrow_mut();
         let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
@@ -1817,12 +1833,15 @@ impl PlatformWindow for X11Window {
     fn activate(&self) {
         let state = self.0.state.borrow();
         let atoms = &state.atoms;
-        if wm_supports(
-            &self.0.xcb,
-            atoms,
-            state.x_root_window,
-            atoms._NET_ACTIVE_WINDOW,
-        ) {
+        // Window managers don't manage override-redirect windows, so they ignore _NET_ACTIVE_WINDOW for them.
+        if !state.override_redirect
+            && wm_supports(
+                &self.0.xcb,
+                atoms,
+                state.x_root_window,
+                atoms._NET_ACTIVE_WINDOW,
+            )
+        {
             let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
             let message = xproto::ClientMessageEvent::new(
                 32,
@@ -1841,15 +1860,7 @@ impl PlatformWindow for X11Window {
                 )
                 .log_err();
         } else {
-            check_reply(
-                || "X11 SetInputFocus failed",
-                self.0.xcb.set_input_focus(
-                    xproto::InputFocus::PARENT,
-                    self.0.x_window,
-                    xproto::Time::CURRENT_TIME,
-                ),
-            )
-            .log_err();
+            self.take_input_focus();
         }
         xcb_flush(&self.0.xcb);
     }
@@ -1949,7 +1960,14 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
-        self.0.state.borrow_mut().mapped = true;
+        let focus_on_map = {
+            let mut state = self.0.state.borrow_mut();
+            state.mapped = true;
+            state.focus_on_map
+        };
+        if focus_on_map {
+            self.take_input_focus();
+        }
         Ok(())
     }
 
