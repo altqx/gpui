@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -100,12 +100,28 @@ fn query_render_extent(
 }
 
 fn normal_hints(
+    bounds: Bounds<DevicePixels>,
+    explicit_position: bool,
     min_size: Option<Size<DevicePixels>>,
     fixed_size: Option<Size<DevicePixels>>,
     max_texture_size: Option<u32>,
 ) -> WmSizeHints {
     let as_hint = |size: Size<DevicePixels>| (size.width.0, size.height.0);
     let mut hints = WmSizeHints::new();
+    if explicit_position {
+        // ICCCM: USPosition/USSize with StaticGravity keeps the client's requested geometry.
+        hints.position = Some((
+            WmSizeHintsSpecification::UserSpecified,
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+        ));
+        hints.size = Some((
+            WmSizeHintsSpecification::UserSpecified,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        ));
+        hints.win_gravity = Some(xproto::Gravity::STATIC);
+    }
     hints.min_size = fixed_size.or(min_size).map(as_hint);
     hints.max_size = fixed_size
         .map(as_hint)
@@ -297,6 +313,9 @@ pub struct X11WindowState {
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
+    hint_bounds: Bounds<DevicePixels>,
+    explicit_position: bool,
+    min_size: Option<Size<Pixels>>,
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
@@ -339,6 +358,19 @@ impl X11WindowState {
     fn is_maximized(&self) -> bool {
         // A maximized window that gets minimized will still retain its maximized state.
         !self.hidden && self.maximized_vertical && self.maximized_horizontal
+    }
+
+    fn normal_hints(&self) -> WmSizeHints {
+        normal_hints(
+            self.hint_bounds,
+            self.explicit_position,
+            self.min_size
+                .map(|size| size.to_device_pixels(self.scale_factor)),
+            (!self.is_resizable).then_some(self.hint_bounds.size),
+            self.renderer
+                .as_ref()
+                .map(|renderer| renderer.max_texture_size()),
+        )
     }
 }
 
@@ -823,7 +855,10 @@ impl X11WindowState {
             // Set max window size hints based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
+            let explicit_position = !params.platform_placement;
             let size_hints = normal_hints(
+                bounds,
+                explicit_position,
                 params
                     .window_min_size
                     .map(|size| size.to_device_pixels(scale_factor)),
@@ -875,6 +910,9 @@ impl X11WindowState {
                 x_screen_index,
                 visual_id: visual.id,
                 bounds: bounds.to_pixels(scale_factor),
+                hint_bounds: bounds,
+                explicit_position,
+                min_size: params.window_min_size,
                 scale_factor,
                 renderer: Some(renderer),
                 atoms: *atoms,
@@ -1351,17 +1389,22 @@ impl X11WindowStatePtr {
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
         let (is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
+            let logical_bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
 
-            let is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
+            let is_resize = logical_bounds.size.width != state.bounds.size.width
+                || logical_bounds.size.height != state.bounds.size.height;
 
             // If it's a resize event (only width/height changed), we ignore `bounds.origin`
             // because it contains wrong values.
             if is_resize {
-                state.bounds.size = bounds.size;
+                state.bounds.size = logical_bounds.size;
+                state.hint_bounds.size = Size {
+                    width: DevicePixels(bounds.size.width),
+                    height: DevicePixels(bounds.size.height),
+                };
             } else {
-                state.bounds = bounds;
+                state.bounds = logical_bounds;
+                state.hint_bounds = bounds.map(DevicePixels);
             }
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
@@ -1504,14 +1547,16 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.0.state.borrow();
+        let mut state = self.0.state.borrow_mut();
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
-        if !state.is_resizable {
+        state.hint_bounds.size = size;
+        if !state.is_resizable || state.explicit_position {
             check_reply(
                 || "X11 change of WM_SIZE_HINTS failed",
-                normal_hints(None, Some(size), None)
+                state
+                    .normal_hints()
                     .set_normal_hints(&*self.0.xcb, self.0.x_window),
             )
             .log_err();
@@ -1536,18 +1581,12 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
-        let state = self.0.state.borrow();
+        let mut state = self.0.state.borrow_mut();
         if !state.is_resizable {
             return;
         }
-        let size_hints = normal_hints(
-            size.map(|size| size.to_device_pixels(state.scale_factor)),
-            None,
-            state
-                .renderer
-                .as_ref()
-                .map(|renderer| renderer.max_texture_size()),
-        );
+        state.min_size = size;
+        let size_hints = state.normal_hints();
         check_reply(
             || "X11 change of WM_SIZE_HINTS failed",
             size_hints.set_normal_hints(&*self.0.xcb, self.0.x_window),
@@ -1557,9 +1596,18 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_position(&mut self, origin: Point<Pixels>) {
-        let scale_factor = self.0.state.borrow().scale_factor;
-        let x = (f32::from(origin.x) * scale_factor).round() as i32;
-        let y = (f32::from(origin.y) * scale_factor).round() as i32;
+        let mut state = self.0.state.borrow_mut();
+        let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
+        let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
+        state.explicit_position = true;
+        state.hint_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
+        check_reply(
+            || "X11 change of WM_SIZE_HINTS failed",
+            state
+                .normal_hints()
+                .set_normal_hints(&*self.0.xcb, self.0.x_window),
+        )
+        .log_err();
         check_reply(
             || format!("X11 ConfigureWindow failed. x: {x}, y: {y}"),
             self.0.xcb.configure_window(
@@ -2234,7 +2282,44 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::wm_class;
+    use super::{normal_hints, wm_class};
+    use gpui::{Bounds, DevicePixels, Point, Size};
+    use x11rb::{properties::WmSizeHintsSpecification, protocol::xproto};
+
+    #[test]
+    fn normal_hints_sets_position_size_and_gravity_only_when_explicit() {
+        let bounds = Bounds::new(
+            Point::new(DevicePixels(120), DevicePixels(240)),
+            Size {
+                width: DevicePixels(800),
+                height: DevicePixels(600),
+            },
+        );
+        let min_size = Size {
+            width: DevicePixels(320),
+            height: DevicePixels(200),
+        };
+
+        let explicit = normal_hints(bounds, true, Some(min_size), None, Some(4096));
+        assert!(matches!(
+            explicit.position,
+            Some((WmSizeHintsSpecification::UserSpecified, 120, 240))
+        ));
+        assert!(matches!(
+            explicit.size,
+            Some((WmSizeHintsSpecification::UserSpecified, 800, 600))
+        ));
+        assert_eq!(explicit.win_gravity, Some(xproto::Gravity::STATIC));
+        assert_eq!(explicit.min_size, Some((320, 200)));
+        assert_eq!(explicit.max_size, Some((4096, 4096)));
+
+        let implicit = normal_hints(bounds, false, Some(min_size), None, Some(4096));
+        assert!(implicit.position.is_none());
+        assert!(implicit.size.is_none());
+        assert_eq!(implicit.win_gravity, None);
+        assert_eq!(implicit.min_size, Some((320, 200)));
+        assert_eq!(implicit.max_size, Some((4096, 4096)));
+    }
 
     #[test]
     fn wm_class_takes_the_icccm_instance_and_the_given_class() {
