@@ -231,6 +231,14 @@ impl PlatformTextSystem for CosmicTextSystem {
         } else {
             let font_ids =
                 state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+            #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
+            let font_ids = if font_ids.is_empty()
+                && let Some(matched) = crate::fontconfig_fallback::matched_family(&font.family)
+            {
+                state.load_family(&matched, &font.features, font.fallbacks.as_ref())?
+            } else {
+                font_ids
+            };
             state.font_ids_by_family_cache.insert(key.clone(), font_ids);
             state.font_ids_by_family_cache[&key].as_ref()
         };
