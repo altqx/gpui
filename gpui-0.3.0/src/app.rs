@@ -1506,6 +1506,11 @@ impl App {
         self.cursor_hide_mode = mode;
     }
 
+    /// Hides the cursor while it is over one of this application's windows, until the mouse moves.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether the cursor is currently visible according to the
     /// platform. This will report `false` after a keyboard input has hidden
     /// the cursor and the user has not yet moved the mouse to restore it.
