@@ -1774,40 +1774,24 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
+// DirectWrite turns these on by default but drops them once a range has an IDWriteTypography.
+const DIRECT_WRITE_DEFAULT_FEATURES: [&str; 4] = ["kern", "liga", "clig", "calt"];
+
 fn apply_font_features(
     direct_write_features: &IDWriteTypography,
     features: &FontFeatures,
 ) -> Result<()> {
     let tag_values = features.tag_value_list();
+    let defaults = DIRECT_WRITE_DEFAULT_FEATURES
+        .into_iter()
+        .filter(|name| !tag_values.iter().any(|(tag, _)| tag.as_str() == *name))
+        .map(|name| (name, 1));
+    let requested = tag_values.iter().map(|(tag, value)| (tag.as_str(), *value));
 
-    // All of these features are enabled by default by DirectWrite.
-    // If you want to (and can) peek into the source of DirectWrite
-    let mut feature_liga = make_direct_write_feature("liga", 1);
-    let mut feature_clig = make_direct_write_feature("clig", 1);
-    let mut feature_calt = make_direct_write_feature("calt", 1);
-
-    for (tag, value) in tag_values {
-        if tag.as_str() == "liga" && *value == 0 {
-            feature_liga.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "clig" && *value == 0 {
-            feature_clig.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "calt" && *value == 0 {
-            feature_calt.parameter = 0;
-            continue;
-        }
-
+    for (tag, value) in defaults.chain(requested) {
         unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, *value))?;
+            direct_write_features.AddFontFeature(make_direct_write_feature(tag, value))?;
         }
-    }
-    unsafe {
-        direct_write_features.AddFontFeature(feature_liga)?;
-        direct_write_features.AddFontFeature(feature_clig)?;
-        direct_write_features.AddFontFeature(feature_calt)?;
     }
 
     Ok(())
