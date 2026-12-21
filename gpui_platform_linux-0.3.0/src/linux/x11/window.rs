@@ -295,6 +295,7 @@ pub struct Callbacks {
     hovered_status_change: Option<Box<dyn FnMut(bool)>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
+    display_changed: Option<Box<dyn FnMut()>>,
     should_close: Option<Box<dyn FnMut() -> bool>>,
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
@@ -423,10 +424,7 @@ impl rwh::HasDisplayHandle for X11Window {
         let Some(non_zero) = NonNull::new(connection) else {
             return Err(rwh::HandleError::Unavailable);
         };
-        let screen_id = {
-            let state = self.0.state.borrow();
-            u64::from(state.display.id()) as i32
-        };
+        let screen_id = self.0.state.borrow().x_screen_index as i32;
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), screen_id);
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
@@ -550,7 +548,7 @@ impl X11WindowState {
 
         let x_screen_index = params
             .display_id
-            .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+            .map_or(x_main_screen_index, X11Display::screen_index);
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
@@ -899,7 +897,12 @@ impl X11WindowState {
                 )?;
             }
 
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+            let display = Rc::new(X11Display::containing(
+                xcb,
+                scale_factor,
+                x_screen_index,
+                params.bounds.center(),
+            )?);
 
             Ok(Self {
                 parent,
@@ -1421,8 +1424,24 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
+    fn follow_display(&self, state: &mut X11WindowState) -> bool {
+        let center = state.bounds.center();
+        if state.display.bounds().contains(&center) {
+            return false;
+        }
+        let Some(display) =
+            X11Display::containing(&self.xcb, state.scale_factor, state.x_screen_index, center)
+                .log_err()
+                .filter(|display| display.id() != state.display.id())
+        else {
+            return false;
+        };
+        state.display = Rc::new(display);
+        true
+    }
+
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let (is_resize, content_size, scale_factor) = {
+        let (is_resize, content_size, scale_factor, display_changed) = {
             let mut state = self.state.borrow_mut();
             let logical_bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
 
@@ -1436,7 +1455,13 @@ impl X11WindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            let display_changed = self.follow_display(&mut state);
+            let result = (
+                is_resize,
+                state.content_size(),
+                state.scale_factor,
+                display_changed,
+            );
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1445,6 +1470,14 @@ impl X11WindowStatePtr {
             }
             result
         };
+
+        if display_changed {
+            let callback = self.callbacks.borrow_mut().display_changed.take();
+            if let Some(mut fun) = callback {
+                fun();
+                self.callbacks.borrow_mut().display_changed = Some(fun);
+            }
+        }
 
         let mut callbacks = self.callbacks.borrow_mut();
         if let Some(ref mut fun) = callbacks.resize {
@@ -1653,7 +1686,16 @@ impl PlatformWindow for X11Window {
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(self.0.state.borrow().display.clone())
+        let state = self.0.state.borrow();
+        X11Display::containing(
+            &self.0.xcb,
+            state.scale_factor,
+            state.x_screen_index,
+            state.bounds.center(),
+        )
+        .log_err()
+        .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
+        .or_else(|| Some(state.display.clone()))
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
@@ -1953,9 +1995,9 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().moved = Some(callback);
     }
 
-    // A GPUI display on X11 is an X screen, which spans every monitor, and a
-    // window never changes screen.
-    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().display_changed = Some(callback);
+    }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.callbacks.borrow_mut().should_close = Some(callback);

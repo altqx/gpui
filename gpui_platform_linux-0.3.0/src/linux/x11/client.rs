@@ -1673,27 +1673,26 @@ impl X11Client {
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
-        let setup = state.xcb_connection.setup();
-        setup
-            .roots
-            .iter()
-            .enumerate()
-            .filter_map(|(root_id, _)| {
-                Some(Rc::new(
-                    X11Display::new(&state.xcb_connection, state.scale_factor, root_id).ok()?,
-                ) as Rc<dyn PlatformDisplay>)
+        (0..state.xcb_connection.setup().roots.len())
+            .flat_map(|root_id| {
+                X11Display::monitors(&state.xcb_connection, state.scale_factor, root_id)
+                    .log_err()
+                    .unwrap_or_default()
             })
+            .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
             .collect()
     }
 
     pub(crate) fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
-        X11Display::new(
+        X11Display::monitors(
             &state.xcb_connection,
             state.scale_factor,
             state.x_root_index,
         )
-        .log_err()
+        .log_err()?
+        .into_iter()
+        .next()
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
