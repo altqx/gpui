@@ -1337,6 +1337,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Enables or disables user input to this window at the platform level.
+    fn set_enabled(&self, _enabled: bool) {}
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
@@ -2856,6 +2858,9 @@ pub struct WindowOptions {
     /// focused window.
     pub parent: Option<AnyWindowHandle>,
 
+    /// Whether opening this window blocks input to every other window already open in the app.
+    pub application_modal: bool,
+
     /// The titlebar configuration of the window
     pub titlebar: Option<TitlebarOptions>,
 
@@ -3050,6 +3055,7 @@ impl Default for WindowOptions {
             window_bounds: None,
             platform_placement: false,
             parent: None,
+            application_modal: false,
             titlebar: Some(TitlebarOptions {
                 title: Default::default(),
                 appears_transparent: Default::default(),

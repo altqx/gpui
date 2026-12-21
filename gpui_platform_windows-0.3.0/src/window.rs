@@ -919,6 +919,22 @@ impl PlatformWindow for WindowsWindow {
             .detach();
     }
 
+    fn set_enabled(&self, enabled: bool) {
+        let this = self.inner.clone();
+        self.inner
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
+                // SAFETY: `this.hwnd` is a live window owned by this thread until `destroyed` is set.
+                unsafe {
+                    let _ = EnableWindow(this.hwnd, enabled);
+                }
+            })
+            .detach();
+    }
+
     fn request_attention(&self) {
         if self.is_active() {
             return;

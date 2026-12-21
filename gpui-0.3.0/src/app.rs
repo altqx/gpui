@@ -981,6 +981,7 @@ pub struct App {
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    application_modals: Vec<(WindowId, Vec<WindowId>)>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -1134,6 +1135,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
+                application_modals: Vec::new(),
                 focus_handles: Arc::new(RwLock::new(FocusMap::default())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
@@ -1783,12 +1785,58 @@ impl App {
         })
     }
 
+    pub(crate) fn is_window_blocked(&self, id: WindowId) -> bool {
+        self.application_modals
+            .iter()
+            .any(|(_, blocked)| blocked.contains(&id))
+    }
+
+    pub(crate) fn blocking_modal_for(&self, id: WindowId) -> Option<AnyWindowHandle> {
+        self.application_modals
+            .iter()
+            .rev()
+            .find(|(_, blocked)| blocked.contains(&id))
+            .and_then(|(modal_id, _)| self.window_handles.get(modal_id).copied())
+    }
+
+    fn remove_application_modal(&mut self, window_id: WindowId) {
+        let mut candidates = Vec::new();
+        self.application_modals.retain_mut(|(modal_id, blocked)| {
+            if *modal_id == window_id {
+                candidates.extend(blocked.iter().copied());
+                false
+            } else {
+                blocked.retain(|&id| id != window_id);
+                true
+            }
+        });
+        let unblocked: Vec<AnyWindowHandle> = candidates
+            .into_iter()
+            .filter(|&id| !self.is_window_blocked(id))
+            .filter_map(|id| self.window_handles.get(&id).copied())
+            .collect();
+        if !unblocked.is_empty() {
+            self.defer(move |cx| {
+                for handle in unblocked {
+                    if !cx.is_window_blocked(handle.id) {
+                        handle
+                            .update(cx, |_, window, _| {
+                                window.platform_window.set_enabled(true);
+                            })
+                            .ok();
+                    }
+                }
+            });
+        }
+    }
+
     pub(crate) fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
         self.update(|cx| {
+            let application_modal = options.application_modal;
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
             match Window::new(handle.into(), options, cx) {
@@ -1816,10 +1864,37 @@ impl App {
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    if application_modal {
+                        let blocked: Vec<WindowId> = cx
+                            .window_handles
+                            .keys()
+                            .copied()
+                            .filter(|&other_id| other_id != id)
+                            .collect();
+                        let blocked_handles: Vec<AnyWindowHandle> = blocked
+                            .iter()
+                            .filter_map(|blocked_id| cx.window_handles.get(blocked_id).copied())
+                            .collect();
+                        cx.application_modals.push((id, blocked));
+                        if !blocked_handles.is_empty() {
+                            cx.defer(move |cx| {
+                                for handle in blocked_handles {
+                                    if cx.is_window_blocked(handle.id) {
+                                        handle
+                                            .update(cx, |_, window, _| {
+                                                window.platform_window.set_enabled(false);
+                                            })
+                                            .ok();
+                                    }
+                                }
+                            });
+                        }
+                    }
                     Ok(handle)
                 }
                 Err(e) => {
                     cx.windows.remove(id);
+                    cx.remove_application_modal(id);
                     Err(e)
                 }
             }
@@ -3563,6 +3638,7 @@ impl App {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.remove_application_modal(window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
                             if let Some(windows) =

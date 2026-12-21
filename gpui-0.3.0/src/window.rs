@@ -1966,6 +1966,7 @@ impl Window {
             window_bounds,
             platform_placement,
             parent,
+            application_modal: _,
             titlebar,
             focus,
             show,
@@ -6707,6 +6708,18 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if cx.is_window_blocked(self.handle.id) {
+            if matches!(event, PlatformInput::MouseDown(_))
+                && let Some(modal) = cx.blocking_modal_for(self.handle.id)
+            {
+                cx.defer(move |cx| {
+                    modal
+                        .update(cx, |_, window, _| window.platform_window.activate())
+                        .ok();
+                });
+            }
+            return DispatchEventResult::default();
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -12390,6 +12403,106 @@ mod tests {
             .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
+    }
+
+    #[gpui::test]
+    fn test_application_modal_windows(cx: &mut TestAppContext) {
+        struct ClickCounter(Rc<Cell<usize>>);
+
+        impl Render for ClickCounter {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        clicks.set(clicks.get() + 1);
+                    })
+            }
+        }
+
+        let open = |cx: &mut TestAppContext, application_modal: bool| {
+            let clicks = Rc::new(Cell::new(0));
+            let handle = cx
+                .app
+                .borrow_mut()
+                .open_window_sync(
+                    WindowOptions {
+                        application_modal,
+                        ..Default::default()
+                    },
+                    {
+                        let clicks = clicks.clone();
+                        move |_, cx| cx.new(|_| ClickCounter(clicks))
+                    },
+                )
+                .unwrap();
+            (handle, clicks)
+        };
+
+        let click = |cx: &mut TestAppContext, handle: AnyWindowHandle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        let (a, a_clicks) = open(cx, false);
+        let (b, b_clicks) = open(cx, true);
+
+        click(cx, a.into());
+        assert_eq!(a_clicks.get(), 0);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(b.into()));
+
+        click(cx, b.into());
+        assert_eq!(b_clicks.get(), 1);
+
+        let (c, c_clicks) = open(cx, false);
+        click(cx, c.into());
+        assert_eq!(c_clicks.get(), 1);
+
+        let (d, d_clicks) = open(cx, true);
+        click(cx, b.into());
+        assert_eq!(b_clicks.get(), 1);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(d.into()));
+
+        click(cx, c.into());
+        assert_eq!(c_clicks.get(), 1);
+
+        click(cx, d.into());
+        assert_eq!(d_clicks.get(), 1);
+
+        d.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+
+        click(cx, b.into());
+        assert_eq!(b_clicks.get(), 2);
+
+        click(cx, c.into());
+        assert_eq!(c_clicks.get(), 2);
+
+        click(cx, a.into());
+        assert_eq!(a_clicks.get(), 0);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(b.into()));
+
+        b.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+
+        click(cx, a.into());
+        assert_eq!(a_clicks.get(), 1);
     }
 }
 
