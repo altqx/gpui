@@ -1052,17 +1052,26 @@ impl X11Client {
                 }
             }
             Event::ConfigureNotify(event) => {
+                let window = self.get_window(event.window)?;
+                let xcb = self.0.borrow().xcb_connection.clone();
+                let root = window.state.borrow().x_root_window;
+                // Real ConfigureNotify coordinates are relative to the WM frame, not the root.
+                let (x, y) = match get_reply(
+                    || "X11 TranslateCoordinates failed.",
+                    xcb.translate_coordinates(event.window, root, 0, 0),
+                )
+                .log_err()
+                {
+                    Some(reply) => (reply.dst_x.into(), reply.dst_y.into()),
+                    None => (event.x.into(), event.y.into()),
+                };
                 let bounds = Bounds {
-                    origin: Point {
-                        x: event.x.into(),
-                        y: event.y.into(),
-                    },
+                    origin: Point { x, y },
                     size: Size {
                         width: event.width.into(),
                         height: event.height.into(),
                     },
                 };
-                let window = self.get_window(event.window)?;
                 window
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")

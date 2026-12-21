@@ -307,7 +307,7 @@ pub struct X11WindowState {
     client: X11ClientStatePtr,
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
-    x_root_window: xproto::Window,
+    pub(crate) x_root_window: xproto::Window,
     x_screen_index: usize,
     visual_id: u32,
     pub(crate) counter_id: sync::Counter,
@@ -1429,18 +1429,8 @@ impl X11WindowStatePtr {
             let is_resize = logical_bounds.size.width != state.bounds.size.width
                 || logical_bounds.size.height != state.bounds.size.height;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = logical_bounds.size;
-                state.hint_bounds.size = Size {
-                    width: DevicePixels(bounds.size.width),
-                    height: DevicePixels(bounds.size.height),
-                };
-            } else {
-                state.bounds = logical_bounds;
-                state.hint_bounds = bounds.map(DevicePixels);
-            }
+            state.bounds = logical_bounds;
+            state.hint_bounds = bounds.map(DevicePixels);
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
