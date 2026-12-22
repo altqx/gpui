@@ -6746,7 +6746,10 @@ impl Window {
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::FileDrop(_) => InputModality::Mouse,
+            PlatformInput::Pinch(_) if self.last_input_was_keyboard() => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
@@ -10544,6 +10547,49 @@ mod tests {
                 move |_, _, _| observed_file_drop_exit.set(observed_file_drop_exit.get() + 1)
             })
         }
+    }
+
+    #[derive(Default)]
+    struct PointerTarget {
+        dropped: Vec<PathBuf>,
+        pinches: usize,
+    }
+
+    impl Render for PointerTarget {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
+                    this.dropped.extend_from_slice(paths.paths())
+                }))
+                .on_pinch(cx.listener(|this, _, _, _| this.pinches += 1))
+        }
+    }
+
+    #[gpui::test]
+    fn file_drops_and_pinches_reach_their_target_after_a_key_press(cx: &mut TestAppContext) {
+        let (target, cx) = cx.add_window_view(|_, _| PointerTarget::default());
+        let position = point(px(20.), px(20.));
+        let path = PathBuf::from("/tmp/dropped.ass");
+
+        cx.simulate_keystrokes("a");
+        cx.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths([path.clone()].into_iter().collect()),
+        });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        assert_eq!(
+            target.read_with(cx, |target, _| target.dropped.clone()),
+            [path]
+        );
+
+        cx.simulate_keystrokes("a");
+        cx.simulate_event(crate::PinchEvent {
+            position,
+            delta: 0.1,
+            ..Default::default()
+        });
+        assert_eq!(target.read_with(cx, |target, _| target.pinches), 1);
     }
 
     impl Render for FileDragView {
