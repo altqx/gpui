@@ -32,6 +32,9 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+pub(crate) const FIRST_FRAME_TIMER_ID: usize = 2;
+/// A window that has no first frame by then, such as after a graphics failure, is shown anyway.
+pub(crate) const FIRST_FRAME_LIMIT_MS: u32 = 2000;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -306,6 +309,11 @@ impl WindowsWindowInner {
                 WindowsDispatcher::execute_runnable(runnable);
             }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == FIRST_FRAME_TIMER_ID {
+            // SAFETY: the timer belongs to this live window.
+            unsafe { KillTimer(Some(handle), FIRST_FRAME_TIMER_ID).log_err() };
+            self.state.uncloak();
+            Some(0)
         } else {
             None
         }

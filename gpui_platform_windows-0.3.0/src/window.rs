@@ -88,6 +88,7 @@ pub struct WindowsWindowState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
+    cloaked_until_first_frame: Cell<bool>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
@@ -190,6 +191,7 @@ impl WindowsWindowState {
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
+            cloaked_until_first_frame: Cell::new(false),
             hwnd,
             draw_coordinator,
             direct_manipulation,
@@ -205,6 +207,13 @@ impl WindowsWindowState {
 
     pub(crate) fn is_maximized(&self) -> bool {
         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
+    }
+
+    /// Shows the window if it's still waiting for its first frame.
+    pub(crate) fn uncloak(&self) {
+        if self.cloaked_until_first_frame.take() {
+            set_cloaked(self.hwnd, false);
+        }
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
@@ -574,6 +583,11 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if set_cloaked(hwnd, true) {
+            this.state.cloaked_until_first_frame.set(true);
+            // SAFETY: the window lives on this thread, and destroying it ends the timer.
+            unsafe { SetTimer(Some(hwnd), FIRST_FRAME_TIMER_ID, FIRST_FRAME_LIMIT_MS, None) };
+        }
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
@@ -1128,6 +1142,7 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        self.state.uncloak();
     }
 
     fn capture_frame(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReadback> {
@@ -1827,9 +1842,26 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     }
 }
 
+/// Windows treats a cloaked window as shown, so it can be activated, but keeps it off the screen.
+fn set_cloaked(hwnd: HWND, cloaked: bool) -> bool {
+    let cloak = BOOL::from(cloaked);
+    // SAFETY: `cloak` outlives the call, and its size is passed along.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            std::mem::size_of_val(&cloak) as u32,
+        )
+    }
+    .log_err()
+    .is_some()
+}
+
 /// Whether the window's contents can reach the screen: it's shown, not
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
-/// desktops without changing their visible state.
+/// desktops without changing their visible state. The app's own cloak doesn't
+/// count, because it ends with the first frame.
 pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
 }
@@ -1844,7 +1876,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
             std::mem::size_of::<u32>() as u32,
         )
     }
-    .is_ok_and(|()| cloaked != 0)
+    .is_ok_and(|()| cloaked & !DWM_CLOAKED_APP != 0)
 }
 
 #[cfg(test)]
