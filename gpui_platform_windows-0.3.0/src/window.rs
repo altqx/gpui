@@ -557,16 +557,17 @@ impl WindowsWindow {
             draw_coordinator,
             parent_hwnd,
         };
+        let (x, y, width, height) = initial_window_rect(dwstyle);
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
+                width,
+                height,
                 owner_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -1661,6 +1662,18 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     Ok(())
 }
 
+/// The position and size to create a window with, before it gets its real placement.
+///
+/// Windows gives a `WS_POPUP` window with the default size no size at all, and a window
+/// smaller than its own frame can't be used to measure that frame.
+fn initial_window_rect(style: WINDOW_STYLE) -> (i32, i32, i32, i32) {
+    if style.contains(WS_POPUP) {
+        (0, 0, 640, 480)
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT)
+    }
+}
+
 fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBorderOffset) -> RECT {
     // NOTE:
     // The reason we're not using `AdjustWindowRectEx()` here is
@@ -1893,9 +1906,55 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
+    use super::{ClickState, WindowBorderOffset, initial_window_rect};
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;
+    use windows::{
+        Win32::{Foundation::RECT, UI::WindowsAndMessaging::*},
+        core::w,
+    };
+
+    #[test]
+    fn a_new_window_is_large_enough_to_measure_its_frame() {
+        for style in [
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+        ] {
+            let (x, y, width, height) = initial_window_rect(style);
+            let mut expected = RECT::default();
+            let offset = WindowBorderOffset::default();
+            // SAFETY: the window belongs to this thread and is destroyed here.
+            unsafe {
+                AdjustWindowRectEx(&mut expected, style, false, WS_EX_DLGMODALFRAME).unwrap();
+                let hwnd = CreateWindowExW(
+                    WS_EX_DLGMODALFRAME,
+                    w!("STATIC"),
+                    w!(""),
+                    style,
+                    x,
+                    y,
+                    width,
+                    height,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                offset.update(hwnd).unwrap();
+                DestroyWindow(hwnd).unwrap();
+            }
+            assert_eq!(
+                (offset.width_offset.get(), offset.height_offset.get()),
+                (
+                    expected.right - expected.left,
+                    expected.bottom - expected.top
+                ),
+                "{style:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_double_click_interval() {
