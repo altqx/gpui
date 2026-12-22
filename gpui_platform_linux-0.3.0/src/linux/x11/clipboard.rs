@@ -327,6 +327,7 @@ impl Inner {
 
         let highest_precedence_format =
             match self.read_single(&reader, selection, self.atoms.TARGETS) {
+                Err(Error::NoAnswer) => return Err(Error::NoAnswer),
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
@@ -455,7 +456,7 @@ impl Inner {
                             // This means we received an indication that an the
                             // data is going to be sent INCRementally. Let's
                             // reset our timeout.
-                            timeout_end += SHORT_TIMEOUT_DUR;
+                            timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
                         }
                         ReadSelNotifyResult::EventNotRecognized => (),
                     }
@@ -486,7 +487,7 @@ impl Inner {
             }
         }
         log::info!("Time-out hit while reading the clipboard.");
-        Err(Error::ContentNotAvailable)
+        Err(Error::NoAnswer)
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -1350,6 +1351,9 @@ pub enum Error {
     /// an incompatible format to the requested one (eg when calling `get_image` on text)
     ContentNotAvailable,
 
+    /// The program that owns the clipboard didn't answer, or stopped sending.
+    NoAnswer,
+
     /// The native clipboard is not accessible due to being held by an other party.
     ///
     /// This "other party" could be a different process or it could be within
@@ -1376,6 +1380,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
 			Error::ContentNotAvailable => f.write_str("The clipboard contents were not available in the requested format or the clipboard is empty."),
+			Error::NoAnswer => f.write_str("The program that owns the clipboard didn't answer."),
 			Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by an other party."),
 			Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
 			Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
@@ -1399,6 +1404,7 @@ impl std::fmt::Debug for Error {
 		}
         let name = kind_to_str!(
             ContentNotAvailable,
+            NoAnswer,
             ClipboardOccupied,
             ConversionFailure,
             Unknown { .. }
