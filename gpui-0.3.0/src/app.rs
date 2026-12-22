@@ -2839,7 +2839,9 @@ impl App {
         let mut cx = self.prepare_spawn();
 
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn(while_app_is_alive(self.this.clone(), async move {
+                f(&mut cx).await
+            }))
     }
 
     /// Spawns the future returned by the given function on the main thread with
@@ -2856,8 +2858,10 @@ impl App {
 
         let mut cx = self.to_async();
 
-        self.foreground_executor
-            .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+        self.foreground_executor.spawn_with_priority(
+            priority,
+            while_app_is_alive(self.this.clone(), async move { f(&mut cx).await }),
+        )
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities

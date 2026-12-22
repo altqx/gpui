@@ -625,8 +625,8 @@ impl Drop for WindowsWindow {
             return;
         }
         self.inner.unregister();
-        // Hiding the HWND can report deactivation and visibility changes after
-        // the GPUI window is gone.
+        // The GPUI window is gone, so nothing may be reported to it any more.
+        self.inner.state.callbacks.close.take();
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
         self.inner.dialog_owner.close();

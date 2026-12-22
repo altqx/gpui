@@ -7,8 +7,12 @@ use crate::{
 use anyhow::{Context as _, bail};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
-use futures::future::FutureExt;
-use std::{future::Future, rc::Weak};
+use futures::future::{FutureExt, LocalBoxFuture};
+use std::{
+    future::{Future, poll_fn},
+    rc::Weak,
+    task::Poll,
+};
 
 use super::{Context, WeakEntity};
 
@@ -23,6 +27,21 @@ pub struct AsyncApp {
     pub(crate) app: Weak<AppCell>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
+}
+
+/// Leaves `future` pending once the app has been dropped, because polling it could use the app.
+pub(crate) fn while_app_is_alive<T: 'static>(
+    app: Weak<AppCell>,
+    future: impl Future<Output = T> + 'static,
+) -> LocalBoxFuture<'static, T> {
+    let mut future = future.boxed_local();
+    poll_fn(move |task| {
+        if app.strong_count() == 0 {
+            return Poll::Pending;
+        }
+        future.poll_unpin(task)
+    })
+    .boxed_local()
 }
 
 impl AsyncApp {
@@ -219,7 +238,9 @@ impl AsyncApp {
     {
         let mut cx = self.clone();
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn(while_app_is_alive(self.app.clone(), async move {
+                f(&mut cx).await
+            }))
     }
 
     /// Determine whether global state of the specified type has been assigned.
@@ -366,7 +387,9 @@ impl AsyncWindowContext {
     {
         let mut cx = self.clone();
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn(while_app_is_alive(self.app.app.clone(), async move {
+                f(&mut cx).await
+            }))
     }
 
     /// Present a platform dialog.

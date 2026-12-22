@@ -623,4 +623,27 @@ mod test {
             "Task should run normally when app is alive"
         );
     }
+
+    #[test]
+    fn tasks_waiting_when_the_app_is_dropped_never_use_it() {
+        let (dispatcher, _background_executor, app) = create_test_app();
+        let (started, waiting) = futures::channel::oneshot::channel::<()>();
+        app.borrow()
+            .spawn(async move |cx| {
+                waiting.await.ok();
+                cx.update(|_| ());
+            })
+            .detach();
+        app.borrow()
+            .to_async()
+            .spawn(async move |cx| cx.update(|_| ()))
+            .detach();
+        app.borrow()
+            .spawn_with_priority(crate::Priority::High, async move |cx| cx.update(|_| ()))
+            .detach();
+
+        drop(app);
+        started.send(()).ok();
+        dispatcher.run_until_parked();
+    }
 }
