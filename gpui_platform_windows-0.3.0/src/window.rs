@@ -669,6 +669,18 @@ impl PlatformWindow for WindowsWindow {
         self.state.bounds()
     }
 
+    fn frame_margins(&self) -> Edges<Pixels> {
+        let offset = &self.state.border_offset;
+        let (left, top) = (offset.left_offset.get(), offset.top_offset.get());
+        Edges {
+            top,
+            right: offset.width_offset.get() - left,
+            bottom: offset.height_offset.get() - top,
+            left,
+        }
+        .map(|margin| px(*margin as f32 / self.state.scale_factor.get()))
+    }
+
     fn is_maximized(&self) -> bool {
         self.state.is_maximized()
     }

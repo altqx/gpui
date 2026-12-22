@@ -1333,6 +1333,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_min_size(&mut self, _size: Option<Size<Pixels>>) {}
     /// Moves the window so its content origin is at `origin` in global coordinates.
     fn set_position(&mut self, _origin: Point<Pixels>) {}
+    /// How far the window system's frame reaches beyond the content on each side.
+    fn frame_margins(&self) -> Edges<Pixels> {
+        Edges::default()
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;

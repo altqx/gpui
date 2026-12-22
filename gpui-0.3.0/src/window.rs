@@ -3654,6 +3654,13 @@ impl Window {
         self.platform_window.set_position(origin);
     }
 
+    /// How far the window system's frame, such as its title bar, reaches beyond
+    /// [`Window::bounds`] on each side. Zero on Wayland, and on X11 until the window manager has
+    /// framed the shown window.
+    pub fn frame_margins(&self) -> Edges<Pixels> {
+        self.platform_window.frame_margins()
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()

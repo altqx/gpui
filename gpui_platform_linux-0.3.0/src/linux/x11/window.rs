@@ -3,11 +3,11 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, Edges, ForegroundExecutor,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
@@ -88,6 +88,7 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
+        _NET_FRAME_EXTENTS,
         _GTK_APPLICATION_ID,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
@@ -1707,6 +1708,35 @@ impl PlatformWindow for X11Window {
 
     fn set_position(&mut self, origin: Point<Pixels>) {
         self.move_to(origin);
+    }
+
+    fn frame_margins(&self) -> Edges<Pixels> {
+        let state = self.0.state.borrow();
+        let reply = get_reply(
+            || "X11 GetProperty for _NET_FRAME_EXTENTS failed.",
+            self.0.xcb.get_property(
+                false,
+                self.0.x_window,
+                state.atoms._NET_FRAME_EXTENTS,
+                xproto::AtomEnum::CARDINAL,
+                0,
+                4,
+            ),
+        );
+        let extents: Vec<u32> = reply
+            .log_err()
+            .and_then(|reply| Some(reply.value32()?.collect()))
+            .unwrap_or_default();
+        let [left, right, top, bottom] = extents[..] else {
+            return Edges::default();
+        };
+        Edges {
+            top,
+            right,
+            bottom,
+            left,
+        }
+        .map(|extent| px(*extent as f32 / state.scale_factor))
     }
 
     fn toggle_fullscreen_on(&self, display: DisplayId) {
