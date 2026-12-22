@@ -9,6 +9,7 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 - Video frames can be written straight into upload memory: `Window::video_uploads` lends up to four `VideoUpload` buffers, a decoder fills one on its own thread, and `VideoFrameData::upload` draws it without another copy. Vulkan and Direct3D 11; `None` elsewhere. `VideoFrameData` has a new field, so code that builds one needs `upload: None`.
 - X11 and Windows windows draw as soon as something changes instead of on the next timer tick; frames that follow each other still keep the display's pace. Only macOS repeats the last frame for a second after fast input.
 - Tables work with Orca's table keys: `accesskit_unix` 0.22.1 and `accesskit_atspi_common` 0.19.1 are now part of this fork and give an element with a row and column count the AT-SPI Table interface, and its cells TableCell. Patch both crates to this fork too.
+- On Linux, screen readers learn whether a drop-down list or a group is open, and when that changes. `accesskit_atspi_common` never passed on the expanded state.
 - On X11 a window stays active while another program handles its global shortcut. Orca announced the whole window again after each of its keys.
 - On Linux a number shaped inside right-to-left text no longer appears turned around in left-to-right text, or the other way round.
 - `cx.notify()` in a focus listener (`on_focus`, `on_blur`, `on_focus_in`, `on_focus_out`, `on_focus_lost`) draws the window again and reaches observers. Both were dropped, because those listeners run while the window draws.

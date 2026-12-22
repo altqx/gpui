@@ -340,6 +340,12 @@ impl NodeWrapper<'_> {
         if state.is_modal() {
             atspi_state.insert(State::Modal);
         }
+        if let Some(expanded) = state.data().is_expanded() {
+            atspi_state.insert(State::Expandable);
+            if expanded {
+                atspi_state.insert(State::Expanded);
+            }
+        }
         if let Some(selected) = state.is_selected() {
             if !state.is_disabled() {
                 atspi_state.insert(State::Selectable);
@@ -1948,4 +1954,96 @@ pub struct CacheNode {
     pub description: String,
     pub role: AtspiRole,
     pub states: StateSet,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use accesskit::{
+        ActionHandler, ActionRequest, Node, NodeId as LocalNodeId, Role, Tree, TreeId, TreeUpdate,
+    };
+    use atspi_common::State;
+
+    use crate::{
+        Adapter, AdapterCallback, AppContext, Event, InterfaceSet, NodeId, ObjectEvent,
+        WindowBounds,
+    };
+
+    #[derive(Clone, Default)]
+    struct StateChanges(Arc<Mutex<Vec<(State, bool)>>>);
+
+    impl AdapterCallback for StateChanges {
+        fn register_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
+        fn unregister_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
+        fn emit_event(&self, _: &Adapter, event: Event) {
+            if let Event::Object {
+                event: ObjectEvent::StateChanged(state, value),
+                ..
+            } = event
+            {
+                self.0.lock().unwrap().push((state, value));
+            }
+        }
+    }
+
+    struct NoActions;
+
+    impl ActionHandler for NoActions {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn window_with_list(expanded: Option<bool>) -> TreeUpdate {
+        let mut window = Node::new(Role::Window);
+        window.set_children([LocalNodeId(1)]);
+        let mut list = Node::new(Role::ComboBox);
+        if let Some(expanded) = expanded {
+            list.set_expanded(expanded);
+        }
+        TreeUpdate {
+            nodes: vec![(LocalNodeId(0), window), (LocalNodeId(1), list)],
+            tree: Some(Tree::new(LocalNodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: LocalNodeId(0),
+        }
+    }
+
+    #[test]
+    fn a_list_says_whether_it_is_open_and_when_that_changes() -> crate::Result<()> {
+        let changes = StateChanges::default();
+        let mut adapter = Adapter::new(
+            &AppContext::new(None),
+            changes.clone(),
+            window_with_list(None),
+            true,
+            WindowBounds::default(),
+            NoActions,
+        );
+        let list = adapter
+            .platform_node(adapter.root_id())
+            .child_at_index(0)?
+            .map(|id| adapter.platform_node(id))
+            .unwrap();
+        let open_state = || {
+            let state = list.state();
+            (
+                state.contains(State::Expandable),
+                state.contains(State::Expanded),
+            )
+        };
+
+        assert_eq!(open_state(), (false, false));
+        adapter.update(window_with_list(Some(false)));
+        assert_eq!(open_state(), (true, false));
+
+        changes.0.lock().unwrap().clear();
+        adapter.update(window_with_list(Some(true)));
+        assert_eq!(open_state(), (true, true));
+        adapter.update(window_with_list(Some(false)));
+        assert_eq!(
+            *changes.0.lock().unwrap(),
+            [(State::Expanded, true), (State::Expanded, false)]
+        );
+        Ok(())
+    }
 }
