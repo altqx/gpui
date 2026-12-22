@@ -1153,7 +1153,7 @@ impl X11Client {
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
-            Event::FocusIn(event) => {
+            Event::FocusIn(event) if !is_hotkey_grab(event.mode) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
@@ -1164,7 +1164,7 @@ impl X11Client {
                 drop(state);
                 self.enable_ime();
             }
-            Event::FocusOut(event) => {
+            Event::FocusOut(event) if !is_hotkey_grab(event.mode) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
@@ -2355,6 +2355,11 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     let micros = 1_000_000_000 / millihertz;
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
+}
+
+/// Another program's global shortcut takes the keyboard only while it is held; the window keeps the focus.
+fn is_hotkey_grab(mode: xproto::NotifyMode) -> bool {
+    matches!(mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB)
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the
