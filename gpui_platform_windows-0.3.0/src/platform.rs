@@ -95,6 +95,8 @@ pub(crate) struct WindowsPlatformState {
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with each window so `WM_SETCURSOR` can read it directly.
     pub(crate) cursor_visible: Arc<AtomicBool>,
+    /// The appearance the app chose with `set_window_appearance`, instead of the system's.
+    pub(crate) chosen_appearance: Cell<Option<WindowAppearance>>,
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
@@ -128,6 +130,7 @@ impl WindowsPlatformState {
             jump_list: RefCell::new(jump_list),
             current_cursor: Cell::new(current_cursor),
             cursor_visible: Arc::new(AtomicBool::new(true)),
+            chosen_appearance: Cell::new(None),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
@@ -321,6 +324,7 @@ impl WindowsPlatform {
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
+            appearance: self.window_appearance(),
             drop_target_helper: self
                 .drop_target_helper
                 .clone()
@@ -801,7 +805,17 @@ impl Platform for WindowsPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        system_appearance().log_err().unwrap_or_default()
+        self.inner.appearance().log_err().unwrap_or_default()
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        if self.inner.state.chosen_appearance.replace(appearance) != appearance {
+            self.post_message(
+                WM_GPUI_APPEARANCE_CHANGED,
+                WPARAM(self.inner.validation_number),
+                LPARAM(0),
+            );
+        }
     }
 
     fn open_url(&self, url: &str) {
@@ -1229,6 +1243,13 @@ impl WindowsPlatformInner {
         }))
     }
 
+    pub(crate) fn appearance(&self) -> Result<WindowAppearance> {
+        self.state
+            .chosen_appearance
+            .get()
+            .map_or_else(system_appearance, Ok)
+    }
+
     fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.raw_window_handles
             .upgrade()?
@@ -1565,6 +1586,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
+    pub(crate) appearance: WindowAppearance,
     pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
