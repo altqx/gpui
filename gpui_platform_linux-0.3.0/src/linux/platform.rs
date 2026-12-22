@@ -1421,6 +1421,7 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::ResizeUpRightDownLeft => &["size_bdiag", "nesw-resize", "fd_double_arrow"],
         CursorStyle::ResizeColumn => &["col-resize", "sb_h_double_arrow"],
         CursorStyle::ResizeRow => &["row-resize", "sb_v_double_arrow"],
+        CursorStyle::AllScroll => &["all-scroll", "fleur", "move"],
         CursorStyle::IBeamCursorForVerticalLayout => &["vertical-text"],
         CursorStyle::OperationNotAllowed => &["not-allowed", "crossed_circle"],
         CursorStyle::DragLink => &["alias"],

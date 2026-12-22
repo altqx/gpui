@@ -34,6 +34,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Option<Shape> {
         CursorStyle::ResizeUpRightDownLeft => Shape::NeswResize,
         CursorStyle::ResizeColumn => Shape::ColResize,
         CursorStyle::ResizeRow => Shape::RowResize,
+        CursorStyle::AllScroll => Shape::AllScroll,
         CursorStyle::IBeamCursorForVerticalLayout => Shape::VerticalText,
         CursorStyle::OperationNotAllowed => Shape::NotAllowed,
         CursorStyle::DragLink => Shape::Alias,

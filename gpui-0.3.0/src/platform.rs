@@ -3418,6 +3418,10 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `row-resize`
     ResizeRow,
 
+    /// A cursor indicating that something can be moved or scrolled in any direction.
+    /// corresponds to the CSS cursor value `all-scroll`
+    AllScroll,
+
     /// A text input cursor for vertical layout
     /// corresponds to the CSS cursor value `vertical-text`
     IBeamCursorForVerticalLayout,
