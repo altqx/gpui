@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::video_upload::{WgpuVideoUpload, WgpuVideoUploads};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -329,6 +331,8 @@ struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     shared_pipelines: Arc<SharedPipelines>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    video_uploads: Option<Arc<WgpuVideoUploads>>,
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
@@ -1270,6 +1274,13 @@ impl WgpuRenderer {
         })
     }
 
+    /// Memory to decode video into for the device this window is drawn with.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn video_uploads(&self) -> Option<Arc<dyn gpui::VideoUploads>> {
+        let uploads = self.core()?.resources.video_uploads.clone()?;
+        Some(uploads)
+    }
+
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
     }
@@ -1652,6 +1663,8 @@ impl WgpuRendererCore {
                 device,
                 queue,
                 shared_pipelines,
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                video_uploads: context.video_uploads(),
                 pipelines,
                 bind_group_layouts,
                 atlas_sampler,
@@ -1788,7 +1801,13 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.prepare_video_frames(scene);
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("main_encoder"),
+                });
+        self.prepare_video_frames(scene, &mut encoder);
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1800,12 +1819,6 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2271,7 +2284,7 @@ impl WgpuRendererCore {
         );
     }
 
-    fn prepare_video_frames(&mut self, scene: &Scene) {
+    fn prepare_video_frames(&mut self, scene: &Scene, encoder: &mut wgpu::CommandEncoder) {
         self.video_frame_counter = self.video_frame_counter.wrapping_add(1);
         let current_frame = self.video_frame_counter;
         let supports_16bit_norm = self.supports_16bit_norm;
@@ -2401,6 +2414,23 @@ impl WgpuRendererCore {
                 0,
                 bytemuck::bytes_of(&params),
             );
+
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if let Some(upload) = &frame.upload {
+                let upload = (&**upload as &dyn std::any::Any).downcast_ref::<WgpuVideoUpload>();
+                let uploads = self.resources.video_uploads.as_deref();
+                match upload.filter(|upload| uploads.is_some_and(|own| upload.belongs_to(own))) {
+                    Some(_) if entry.generation == Some(frame.generation) => {}
+                    Some(upload) => {
+                        let (y, u, v) = (&entry.y_texture, &entry.u_texture, &entry.v_texture);
+                        upload.copy_to(encoder, [Some(y), u.as_ref(), v.as_ref()]);
+                        entry.generation = Some(frame.generation);
+                    }
+                    // Its device is gone, and the memory with it.
+                    None => drop(self.resources.video_surfaces.remove(&paint.surface_id)),
+                }
+                continue;
+            }
 
             if entry.generation != Some(frame.generation) {
                 let y_rect = if needs_alloc { None } else { frame.dirty_rect };
@@ -3267,6 +3297,10 @@ impl QueryPool {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
+        Self::on_device(context, target_format)
+    }
+
+    fn on_device(context: WgpuContext, target_format: wgpu::TextureFormat) -> anyhow::Result<Self> {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -3790,6 +3824,224 @@ mod tests {
             let image = renderer.render_scene_to_image(&scene, device_size(65, 8))?;
             assert_pixel(&image, 32, 4, middle);
         }
+        Ok(())
+    }
+
+    fn renderer_with_uploads() -> anyhow::Result<(WgpuHeadlessRenderer, Arc<WgpuVideoUploads>)> {
+        Ok(with_uploads(WgpuHeadlessRenderer::new()?))
+    }
+
+    fn on_own_device() -> anyhow::Result<WgpuHeadlessRenderer> {
+        let (context, target_format) = WgpuContext::create_headless()?;
+        WgpuHeadlessRenderer::on_device(context, target_format)
+    }
+
+    fn with_uploads(
+        mut renderer: WgpuHeadlessRenderer,
+    ) -> (WgpuHeadlessRenderer, Arc<WgpuVideoUploads>) {
+        let device = Arc::clone(&renderer.context.device);
+        let uploads = Arc::new(WgpuVideoUploads::new(
+            &device,
+            &renderer.context.queue,
+            renderer.context.errors(),
+        ));
+        renderer.core.resources.video_uploads = Some(Arc::clone(&uploads));
+        (renderer, uploads)
+    }
+
+    fn draw_video(
+        renderer: &mut WgpuHeadlessRenderer,
+        frame: &Arc<gpui::VideoFrameData>,
+    ) -> anyhow::Result<image::RgbaImage> {
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: gpui::size(ScaledPixels(64.0), ScaledPixels(36.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintVideoFrame {
+            order: 0,
+            surface_id: VideoSurfaceId(1),
+            bounds,
+            content_mask: gpui::ContentMask { bounds },
+            frame: Arc::clone(frame),
+        });
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(64, 36))
+    }
+
+    /// A frame whose samples depend on `seed` and their place, in `upload` or in planes of its own.
+    fn video_frame(
+        format: VideoPixelFormat,
+        seed: usize,
+        mut upload: Option<Box<dyn gpui::VideoUpload>>,
+    ) -> Arc<gpui::VideoFrameData> {
+        let fill = |bytes: &mut [u8]| {
+            for (at, byte) in bytes.iter_mut().enumerate() {
+                *byte = if format.is_10bit() && at % 2 == 1 {
+                    1
+                } else {
+                    (at * 7 + seed * 40) as u8
+                };
+            }
+        };
+        let samples = if format.is_10bit() { 256 } else { 128 };
+        let planes = if let Some(upload) = &mut upload {
+            for (bytes, stride) in upload.planes_mut().into_iter().flatten() {
+                assert_eq!(stride, 256);
+                for row in bytes.chunks_mut(256) {
+                    fill(&mut row[..samples]);
+                }
+            }
+            [None, None, None]
+        } else {
+            let row = {
+                let mut row = vec![0; samples];
+                fill(&mut row);
+                row
+            };
+            let chroma = (!format.is_biplanar()).then_some(());
+            let plane = |rows: usize| gpui::VideoPlane {
+                bytes: row.repeat(rows),
+                stride: samples as u32,
+            };
+            [Some(plane(72)), Some(plane(36)), chroma.map(|()| plane(36))]
+        };
+        Arc::new(gpui::VideoFrameData {
+            generation: seed as u64,
+            width: 128,
+            height: 72,
+            format,
+            color_matrix: gpui::VideoColorMatrix::Bt709,
+            color_range: gpui::VideoColorRange::Limited,
+            planes,
+            upload: upload.map(Arc::from),
+            dirty_rect: None,
+        })
+    }
+
+    #[test]
+    fn a_frame_in_driver_memory_draws_like_one_in_planes() -> anyhow::Result<()> {
+        use gpui::VideoUploads as _;
+        for format in [
+            VideoPixelFormat::Yuv420p8,
+            VideoPixelFormat::Nv12,
+            VideoPixelFormat::Yuv420p10Le,
+            VideoPixelFormat::P010Le,
+        ] {
+            let (mut renderer, uploads) = renderer_with_uploads()?;
+            let expected = draw_video(&mut renderer, &video_frame(format, 1, None))?;
+            assert!(
+                expected
+                    .pixels()
+                    .any(|pixel| pixel != expected.get_pixel(0, 0))
+            );
+            let upload = uploads.take(format, 128, 72);
+            let frame = video_frame(format, 2, upload);
+            assert_ne!(draw_video(&mut renderer, &frame)?, expected, "{format:?}");
+            let upload = uploads.take(format, 128, 72);
+            assert!(upload.is_some());
+            let frame = video_frame(format, 1, upload);
+            assert_eq!(draw_video(&mut renderer, &frame)?, expected, "{format:?}");
+
+            let planes = frame.upload.as_ref().and_then(|upload| upload.read());
+            let mut read_back = Arc::into_inner(video_frame(format, 3, None)).expect("one owner");
+            read_back.planes = planes.expect("the device is there");
+            let read_back = draw_video(&mut renderer, &Arc::new(read_back))?;
+            assert_eq!(read_back, expected, "{format:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_decoder_can_finish_writing_after_its_window_or_device_is_gone() -> anyhow::Result<()> {
+        use gpui::VideoUploads as _;
+        let format = VideoPixelFormat::Yuv420p8;
+        for ending in ["cleared", "closed", "device lost"] {
+            let (mut renderer, uploads) = with_uploads(on_own_device()?);
+            let shown = video_frame(format, 1, uploads.take(format, 128, 72));
+            draw_video(&mut renderer, &shown)?;
+            let drawn_before = video_frame(format, 2, uploads.take(format, 128, 72));
+            draw_video(&mut renderer, &drawn_before)?;
+            drop(drawn_before);
+            draw_video(&mut renderer, &shown)?;
+            let mut lent = Vec::new();
+            while let Some(upload) = uploads.take(format, 128, 72) {
+                lent.push(upload);
+            }
+            assert!(lent.len() > 1);
+
+            uploads.clear();
+            if ending == "device lost" {
+                let device = &renderer.context.device;
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                device.destroy();
+                device.poll(wgpu::PollType::Poll).ok();
+                renderer.context.errors().mark_lost();
+                lent.pop();
+                assert!(uploads.take(format, 128, 72).is_none());
+                assert!(
+                    shown
+                        .upload
+                        .as_ref()
+                        .is_some_and(|upload| upload.read().is_none())
+                );
+            }
+            if ending != "cleared" {
+                drop((renderer, uploads));
+            }
+            let decoder = std::thread::spawn(move || {
+                for upload in &mut lent {
+                    for (bytes, _) in upload.planes_mut().into_iter().flatten() {
+                        bytes.fill(200);
+                    }
+                }
+                lent.len()
+            });
+            assert!(decoder.join().is_ok_and(|written| written > 1), "{ending}");
+            drop(shown);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_memory_is_handed_out_again_only_after_its_frame_is_gone() -> anyhow::Result<()> {
+        use gpui::VideoUploads as _;
+        let format = VideoPixelFormat::Nv12;
+        let (mut renderer, uploads) = renderer_with_uploads()?;
+        let mut frames = Vec::new();
+        while let Some(upload) = uploads.take(format, 128, 72) {
+            frames.push(video_frame(format, frames.len(), Some(upload)));
+            assert!(frames.len() < 10, "no limit");
+        }
+        let mut pictures = Vec::new();
+        for frame in &frames {
+            pictures.push(draw_video(&mut renderer, frame)?);
+        }
+        assert!(uploads.take(format, 128, 72).is_none());
+        frames.remove(0);
+        pictures.remove(0);
+        for seed in 10..14 {
+            let frame = video_frame(format, seed, uploads.take(format, 128, 72));
+            assert!(frame.upload.is_some(), "not given back");
+            draw_video(&mut renderer, &frame)?;
+        }
+        for (frame, picture) in frames.iter().zip(&pictures) {
+            assert_eq!(&draw_video(&mut renderer, frame)?, picture);
+        }
+
+        uploads.clear();
+        assert_eq!(&draw_video(&mut renderer, &frames[0])?, &pictures[0]);
+        let in_use = frames.len();
+        let after: Vec<_> = std::iter::from_fn(|| uploads.take(format, 128, 72)).collect();
+        assert_eq!(after.len(), 1, "with {in_use} still in use");
+
+        let (mut other_device, _) = with_uploads(on_own_device()?);
+        let skipped = draw_video(&mut other_device, &frames[0])?;
+        assert!(
+            skipped
+                .pixels()
+                .all(|pixel| pixel == skipped.get_pixel(0, 0))
+        );
         Ok(())
     }
 

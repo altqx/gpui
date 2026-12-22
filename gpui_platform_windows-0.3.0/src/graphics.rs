@@ -73,6 +73,10 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn video_uploads(&self) -> Option<Arc<dyn gpui::VideoUploads>> {
+            match *self {}
+        }
+
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
             match *self {}
         }

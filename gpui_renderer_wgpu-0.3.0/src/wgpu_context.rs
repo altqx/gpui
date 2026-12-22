@@ -1,5 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::video_upload::WgpuVideoUploads;
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
@@ -21,6 +23,8 @@ pub struct WgpuContext {
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
     shared_pipelines: Arc<SharedPipelines>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    video_uploads: Option<Arc<WgpuVideoUploads>>,
 }
 
 /// Lower is better; see [`WgpuContext::sort_adapters`].
@@ -72,6 +76,12 @@ impl DeviceErrorState {
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// What a real loss does, which a test can't cause.
+    #[cfg(test)]
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
     }
 
     fn record(&self, error: String) {
@@ -240,7 +250,7 @@ impl WgpuContext {
         not(target_family = "wasm"),
         any(test, feature = "bench-support", feature = "test-support", feature = "headless")
     ))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
@@ -342,17 +352,23 @@ impl WgpuContext {
             adapter.get_info().backend
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let video_uploads = (adapter.get_info().backend == wgpu::Backend::Vulkan)
+            .then(|| Arc::new(WgpuVideoUploads::new(&device, &queue, &errors)));
 
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
+            device,
+            queue,
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
             shared_pipelines: Arc::default(),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            video_uploads,
         }
     }
 
@@ -374,6 +390,11 @@ impl WgpuContext {
 
     pub(crate) fn shared_pipelines(&self) -> Arc<SharedPipelines> {
         Arc::clone(&self.shared_pipelines)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn video_uploads(&self) -> Option<Arc<WgpuVideoUploads>> {
+        self.video_uploads.clone()
     }
 
     pub fn supports_transient_attachments(&self) -> bool {

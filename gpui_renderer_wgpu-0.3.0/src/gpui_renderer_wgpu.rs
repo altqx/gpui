@@ -1,6 +1,8 @@
 mod cosmic_text_system;
 #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
 mod fontconfig_fallback;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod video_upload;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

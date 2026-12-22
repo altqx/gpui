@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.15
+
+- Video frames can be written straight into upload memory: `Window::video_uploads` lends up to four `VideoUpload` buffers, a decoder fills one on its own thread, and `VideoFrameData::upload` draws it without another copy. Vulkan and Direct3D 11; `None` elsewhere. `VideoFrameData` has a new field, so code that builds one needs `upload: None`.
+
 ### v0.3.0-hikari.14
 
 - New `CursorStyle::None`: no pointer over an element, and `CursorStyle::AllScroll`: move in any direction. Both on X11, Wayland and Windows.

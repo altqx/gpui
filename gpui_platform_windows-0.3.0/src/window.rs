@@ -1184,6 +1184,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().sprite_atlas()
     }
 
+    fn video_uploads(&self) -> Option<Arc<dyn gpui::VideoUploads>> {
+        self.state.renderer.borrow().video_uploads()
+    }
+
     fn get_raw_handle(&self) -> HWND {
         self.inner.hwnd
     }

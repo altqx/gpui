@@ -70,6 +70,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::video_upload::{D3D11VideoUpload, D3D11VideoUploads};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -105,6 +106,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    video_uploads: D3D11VideoUploads,
     device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
@@ -173,6 +175,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            video_uploads,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -187,6 +190,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            video_uploads: video_uploads.clone(),
             device_context1,
             dxgi_device,
             annotation,
@@ -249,6 +253,12 @@ impl D3D11Renderer {
     /// Returns the atlas used to store sprites for this renderer.
     pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// Memory that video for windows on this device can be written into.
+    pub fn video_uploads(&self) -> Option<Arc<dyn gpui::VideoUploads>> {
+        let uploads = self.devices.as_ref()?.video_uploads.clone();
+        Some(Arc::new(uploads))
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
@@ -1000,7 +1010,23 @@ impl D3D11Renderer {
             };
             entry.last_used_frame = current_frame;
 
-            if entry.generation != Some(frame.generation) {
+            if entry.generation != Some(frame.generation)
+                && let Some(upload) = &frame.upload
+            {
+                let upload = (&**upload as &dyn std::any::Any).downcast_ref::<D3D11VideoUpload>();
+                let Some(upload) = upload.filter(|upload| upload.belongs_to(&devices.video_uploads))
+                else {
+                    self.video_surfaces.remove(&paint.surface_id);
+                    continue;
+                };
+                let targets = [
+                    Some(&entry.y_texture),
+                    entry.u_texture.as_ref(),
+                    entry.v_texture.as_ref(),
+                ];
+                upload.copy_to(targets);
+                entry.generation = Some(frame.generation);
+            } else if entry.generation != Some(frame.generation) {
                 let y_rect = if needs_alloc { None } else { frame.dirty_rect };
                 if let Some(plane_y) = &frame.planes[0] {
                     upload_video_plane(
@@ -1027,6 +1053,7 @@ impl D3D11Renderer {
             }
         }
 
+        devices.video_uploads.map_buffers();
         self.video_surfaces
             .retain(|_, entry| current_frame.wrapping_sub(entry.last_used_frame) <= 2);
         Ok(())
@@ -1458,7 +1485,7 @@ impl VideoFramePipeline {
     }
 }
 
-fn video_plane_dxgi_formats(
+pub(crate) fn video_plane_dxgi_formats(
     format: VideoPixelFormat,
 ) -> (DXGI_FORMAT, Option<DXGI_FORMAT>, Option<DXGI_FORMAT>) {
     match format {
@@ -1480,7 +1507,7 @@ fn video_plane_dxgi_formats(
     }
 }
 
-fn dxgi_texel_bytes(format: DXGI_FORMAT) -> u32 {
+pub(crate) fn dxgi_texel_bytes(format: DXGI_FORMAT) -> u32 {
     match format {
         DXGI_FORMAT_R8_UNORM => 1,
         DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R16_UNORM => 2,

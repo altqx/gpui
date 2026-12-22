@@ -8116,6 +8116,12 @@ impl Window {
         self.platform_window.gpu_specs()
     }
 
+    /// Driver memory to decode video into for [`Self::paint_video_frame`]. Ask again for every frame: it changes
+    /// when the GPU device is replaced.
+    pub fn video_uploads(&self) -> Option<Arc<dyn crate::VideoUploads>> {
+        self.platform_window.video_uploads()
+    }
+
     /// Perform titlebar double-click action.
     /// This is macOS specific.
     pub fn titlebar_double_click(&self) {

@@ -165,6 +165,10 @@ default-features = false
 version = "31.0.1"
 features = ["wgsl-in"]
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ash]
+version = "0.38"
+default-features = false
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wgpu]
 version = "31.0.1"
 features = [

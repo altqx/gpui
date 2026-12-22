@@ -3,6 +3,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod video_upload;
 
 use std::sync::{
     Arc,

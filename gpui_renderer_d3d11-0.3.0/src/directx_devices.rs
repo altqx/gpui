@@ -1,3 +1,4 @@
+use crate::video_upload::D3D11VideoUploads;
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
@@ -41,6 +42,7 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) video_uploads: D3D11VideoUploads,
 }
 
 impl DirectXDevices {
@@ -63,11 +65,13 @@ impl DirectXDevices {
             _ => unreachable!(),
         }
 
+        let video_uploads = D3D11VideoUploads::new(&device, &device_context);
         Ok(Self {
             adapter,
             dxgi_factory,
             device,
             device_context,
+            video_uploads,
         })
     }
 }

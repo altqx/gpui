@@ -1304,6 +1304,36 @@ pub struct VideoPlane {
     pub stride: u32,
 }
 
+/// Driver memory that one video frame is written into, on any thread.
+///
+/// The renderer copies it to the GPU without touching the pixels again. Dropping it gives the memory back to
+/// its [`VideoUploads`].
+pub trait VideoUpload: std::any::Any + Send + Sync + std::fmt::Debug {
+    /// Each plane's bytes and row stride; the last row may end after its pixels. Write only: reading this
+    /// memory can be very slow.
+    fn planes_mut(&mut self) -> [Option<(&mut [u8], u32)>; 3];
+
+    /// Copies the written planes back into ordinary memory, waiting for the GPU. Only for the window's thread.
+    ///
+    /// The planes can't be written any more afterwards. `None` when the device is lost.
+    fn read(&self) -> Option<[Option<VideoPlane>; 3]>;
+}
+
+/// Hands out a limited number of [`VideoUpload`]s for the GPU device of a window.
+pub trait VideoUploads: Send + Sync + std::fmt::Debug {
+    /// `None` when every buffer is in use or the device can't provide one now. Use [`VideoFrameData::planes`] then.
+    fn take(
+        &self,
+        format: VideoPixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<Box<dyn VideoUpload>>;
+
+    /// Frees the memory, on some platforms with the next drawn frame. Buffers still in use follow when they are
+    /// dropped.
+    fn clear(&self);
+}
+
 /// Decoded planar YCbCr frame ready for GPU upload and conversion.
 #[derive(Debug)]
 pub struct VideoFrameData {
@@ -1321,6 +1351,8 @@ pub struct VideoFrameData {
     pub color_range: VideoColorRange,
     /// Plane buffers: `[Y, U/UV, V]` (`planes[2]` is `None` for biplanar; only `planes[0]` is used for `Rgba8Premul`).
     pub planes: [Option<VideoPlane>; 3],
+    /// The planes in driver memory instead of `planes`. Only windows on the device it came from draw it.
+    pub upload: Option<Arc<dyn VideoUpload>>,
     /// Optional sub-rectangle `[x, y, width, height]` to upload in place when reusing an existing GPU texture.
     pub dirty_rect: Option<[u32; 4]>,
 }
