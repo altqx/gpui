@@ -6,6 +6,7 @@
 pub(crate) struct KeyboardFocus<Id> {
     seat: Option<Id>,
     grabs: Vec<PopupGrab<Id>>,
+    deactivated: Option<Id>,
 }
 
 #[derive(Debug)]
@@ -19,6 +20,7 @@ impl<Id> Default for KeyboardFocus<Id> {
         Self {
             seat: None,
             grabs: Vec::new(),
+            deactivated: None,
         }
     }
 }
@@ -26,6 +28,19 @@ impl<Id> Default for KeyboardFocus<Id> {
 impl<Id: Clone + PartialEq> KeyboardFocus<Id> {
     pub(crate) fn enter(&mut self, window: Id) {
         self.seat = Some(window);
+        self.deactivated = None;
+    }
+
+    /// Hyprland leaves the keyboard with a grabbing popup when it activates another app, and only
+    /// tells the toplevel window under the popup. Returns whether the target changed.
+    pub(crate) fn set_toplevel_activated(&mut self, toplevel: &Id, activated: bool) -> bool {
+        let before = self.target();
+        if activated {
+            self.deactivated.take_if(|window| window == toplevel);
+        } else if self.grabs.iter().any(|grab| grab.parent == *toplevel) {
+            self.deactivated = Some(toplevel.clone());
+        }
+        self.target() != before
     }
 
     pub(crate) fn leave(&mut self, window: &Id) {
@@ -40,6 +55,7 @@ impl<Id: Clone + PartialEq> KeyboardFocus<Id> {
 
     pub(crate) fn window_closed(&mut self, window: &Id) {
         self.grabs.retain(|grab| grab.popup != *window);
+        self.deactivated.take_if(|toplevel| toplevel == window);
         self.leave(window);
     }
 
@@ -53,6 +69,9 @@ impl<Id: Clone + PartialEq> KeyboardFocus<Id> {
 
     /// The window that key and input method events belong to.
     pub(crate) fn target(&self) -> Option<Id> {
+        if self.deactivated.is_some() {
+            return None;
+        }
         let mut target = self.seat.as_ref()?;
         while let Some(grab) = self.grabs.iter().rfind(|grab| grab.parent == *target) {
             target = &grab.popup;
@@ -98,6 +117,30 @@ mod tests {
         let mut focus = focused("other");
         focus.popup_grabbed("menu", "host");
         assert_eq!(focus.target(), Some("other"));
+    }
+
+    #[test]
+    fn popups_lose_the_keyboard_when_only_their_toplevel_hears_of_it() {
+        let mut focus = focused("host");
+        assert!(!focus.set_toplevel_activated(&"host", false));
+        assert_eq!(focus.target(), Some("host"));
+
+        focus.popup_grabbed("menu", "host");
+        focus.popup_grabbed("submenu", "menu");
+        assert!(!focus.set_toplevel_activated(&"other", false));
+        assert_eq!(focus.target(), Some("submenu"));
+        assert!(focus.set_toplevel_activated(&"host", false));
+        assert_eq!(focus.target(), None);
+        assert!(focus.set_toplevel_activated(&"host", true));
+        assert_eq!(focus.target(), Some("submenu"));
+
+        focus.set_toplevel_activated(&"host", false);
+        focus.window_closed(&"submenu");
+        focus.window_closed(&"menu");
+        assert_eq!(focus.target(), None);
+        focus.leave(&"host");
+        focus.enter("host");
+        assert_eq!(focus.target(), Some("host"));
     }
 
     #[test]
