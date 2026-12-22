@@ -95,6 +95,7 @@ use crate::linux::{
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
+        keyboard_focus::KeyboardFocus,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
         window::WaylandWindow,
@@ -405,7 +406,9 @@ pub(crate) struct WaylandClientState {
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
+    /// Where key events go. Differs from the compositor's focus while a grabbing popup is open.
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    keyboard_focus: KeyboardFocus<ObjectId>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -719,6 +722,64 @@ impl WaylandClientStatePtr {
         true
     }
 
+    fn update_keyboard_focus(&self) {
+        let Some(client) = self.try_get_client() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        let new_window = state
+            .keyboard_focus
+            .target()
+            .and_then(|surface_id| get_window(&mut state, &surface_id));
+        drop(state);
+        self.focus_keyboard_on(new_window);
+    }
+
+    fn focus_keyboard_on(&self, new_window: Option<WaylandWindowStatePtr>) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let old_window = state.keyboard_focused_window.take();
+        state.keyboard_focused_window = new_window.clone();
+        if let (Some(old_window), Some(new_window)) = (&old_window, &new_window)
+            && old_window.ptr_eq(new_window)
+        {
+            return;
+        }
+        if old_window.is_some() {
+            state.repeat.current_id += 1;
+            if let Some(compose) = &mut state.compose_state {
+                compose.reset();
+            }
+            state.pre_edit_text.take();
+        }
+        drop(state);
+
+        if let Some(window) = old_window {
+            window.handle_ime(ImeInput::DeleteText);
+            window.set_focused(false);
+        }
+        if let Some(window) = new_window {
+            window.set_focused(true);
+        }
+    }
+
+    /// Deactivates a popup the compositor dismissed while its window still exists, so that closing
+    /// it can be told apart from a close by the app.
+    fn popup_dismissed(&self, popup: &WaylandWindowStatePtr) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        state.keyboard_focus.window_closed(&popup.surface().id());
+        state.defer_keyboard_focus_update(self.clone());
+        let had_keyboard = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|window| window.ptr_eq(popup));
+        drop(state);
+        if had_keyboard {
+            self.focus_keyboard_on(None);
+        }
+    }
+
     pub fn enable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -732,9 +793,10 @@ impl WaylandClientStatePtr {
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
+            let offset = state.offset_from_seat_focus(&window);
             drop(state);
             if let Some(area) = window.get_ime_area() {
-                let area = ImeCursorRectangle::from(area);
+                let area = ImeCursorRectangle::from(area + offset);
                 set_ime_cursor_rectangle(&text_input, area);
                 cursor_rectangle = Some(area);
             }
@@ -770,7 +832,17 @@ impl WaylandClientStatePtr {
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
-        update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+        let offset = state
+            .keyboard_focused_window
+            .clone()
+            .map_or_else(Point::default, |window| {
+                state.offset_from_seat_focus(&window)
+            });
+        update_ime_cursor_rectangle(
+            &text_input,
+            &mut state.last_ime_cursor_rectangle,
+            bounds + offset,
+        );
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -820,11 +892,17 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.keyboard_focused_window = Some(window);
+        if let Some(window) = state.keyboard_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                state.repeat.current_id += 1;
+            } else {
+                state.keyboard_focused_window = Some(window);
+            }
         }
+        if state.keyboard_focus.has_grabs() {
+            state.defer_keyboard_focus_update(self.clone());
+        }
+        state.keyboard_focus.window_closed(surface_id);
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -834,6 +912,30 @@ impl WaylandClientStatePtr {
 }
 
 impl WaylandClientState {
+    /// Runs after the current event batch: activation callbacks can't run while gpui opens or
+    /// closes a window.
+    fn defer_keyboard_focus_update(&self, client: WaylandClientStatePtr) {
+        self.common
+            .borrow()
+            .foreground_executor
+            .spawn(async move { client.update_keyboard_focus() })
+            .detach();
+    }
+
+    /// The input method protocol positions relative to the surface the compositor focused.
+    fn offset_from_seat_focus(&self, window: &WaylandWindowStatePtr) -> Point<Pixels> {
+        let mut offset = Point::default();
+        let mut window = window.clone();
+        while self.keyboard_focus.seat() != Some(&window.surface().id()) {
+            let Some((popup_offset, parent)) = window.popup_offset_and_parent() else {
+                return Point::default();
+            };
+            offset += popup_offset;
+            window = parent;
+        }
+        offset
+    }
+
     fn hide_cursor_until_mouse_moves(&mut self) {
         if self.cursor_hidden_window.is_some() {
             return;
@@ -1136,6 +1238,7 @@ impl WaylandConnection {
             button_pressed: None,
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            keyboard_focus: KeyboardFocus::default(),
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
@@ -1356,7 +1459,12 @@ impl WaylandConnection {
                             .find(|window| window.handle() == parent)
                             .cloned()
                     })
-                    .or_else(|| state.keyboard_focused_window.clone()),
+                    .or_else(|| {
+                        state
+                            .keyboard_focused_window
+                            .as_ref()
+                            .map(WaylandWindowStatePtr::below_popups)
+                    }),
                 None,
             ),
         };
@@ -1365,6 +1473,10 @@ impl WaylandConnection {
             .display_id
             .and_then(|display_id| state.wl_output(display_id));
 
+        let grab_parent = popup_grab
+            .as_ref()
+            .and(parent.as_ref())
+            .map(|parent| parent.surface().id());
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
 
@@ -1384,7 +1496,11 @@ impl WaylandConnection {
         if window.0.toplevel().is_some() {
             state.consume_startup_activation_token(&window.0.surface());
         }
-        state.windows.insert(surface_id, window.0.clone());
+        state.windows.insert(surface_id.clone(), window.0.clone());
+        if let Some(grab_parent) = grab_parent {
+            state.keyboard_focus.popup_grabbed(surface_id, grab_parent);
+            state.defer_keyboard_focus_update(WaylandClientStatePtr(Rc::downgrade(&self.0)));
+        }
 
         Ok(Box::new(window))
     }
@@ -1559,7 +1675,7 @@ impl WaylandConnection {
 
         let client_state = self.0.borrow();
         let active_window = client_state.keyboard_focused_window.as_ref();
-        inner(active_window.map(|aw| aw.surface()))
+        inner(active_window.map(|window| window.below_popups().surface()))
     }
 }
 
@@ -1922,6 +2038,7 @@ impl Dispatch<xdg_popup::XdgPopup, ObjectId> for WaylandClientStatePtr {
         let should_close = window.handle_popup_event(event);
 
         if should_close {
+            this.popup_dismissed(&window);
             // The close logic will be handled in drop_window()
             window.close();
         }
@@ -2058,6 +2175,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        // A closed popup hands the keyboard on in a later task. A key can arrive before that.
+        if matches!(event, wl_keyboard::Event::Key { .. })
+            && state.keyboard_focused_window.is_none()
+            && state.keyboard_focus.target().is_some()
+        {
+            drop(state);
+            this.update_keyboard_focus();
+            state = client.borrow_mut();
+        }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.characters_per_second = rate as u32;
@@ -2099,30 +2225,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                state.keyboard_focus.enter(surface.id());
                 state.enter_token = Some(());
-
-                if let Some(window) = state.keyboard_focused_window.clone() {
-                    drop(state);
-                    window.set_focused(true);
-                }
+                drop(state);
+                this.update_keyboard_focus();
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                let keyboard_focused_window = get_window(&mut state, &surface.id());
-                state.keyboard_focused_window = None;
+                state.keyboard_focus.leave(&surface.id());
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
                 state.restore_cursor_after_hide();
 
-                if let Some(window) = keyboard_focused_window {
-                    if let Some(ref mut compose) = state.compose_state {
-                        compose.reset();
-                    }
-                    state.pre_edit_text.take();
+                // A compositor that focuses grabbing popups itself sends the popup's enter next.
+                if state.keyboard_focus.has_grabs() {
+                    state.defer_keyboard_focus_update(this.clone());
+                } else {
                     drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
-                    window.set_focused(false);
+                    this.update_keyboard_focus();
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -2166,8 +2286,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 if key_state == wl_keyboard::KeyState::Pressed {
                     let focused_surface = state
-                        .keyboard_focused_window
-                        .as_ref()
+                        .keyboard_focus
+                        .seat()
+                        .and_then(|surface_id| state.windows.get(surface_id))
                         .map(|window| window.surface());
                     state.serial_tracker.update_with_focused_surface(
                         SerialKind::KeyPress,
@@ -2366,6 +2487,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
 
                 if let Some(text) = state.ime_pre_edit.take() {
                     let range = state.ime_pre_edit_range.take();
+                    let offset = state.offset_from_seat_focus(&window);
                     drop(state);
                     window.handle_ime(ImeInput::SetMarkedText(text, range));
                     if let Some(area) = window.get_ime_area() {
@@ -2373,7 +2495,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                         set_ime_cursor_rectangle_after_done(
                             text_input,
                             &mut state.last_ime_cursor_rectangle,
-                            area,
+                            area + offset,
                             last_serial.as_raw() == serial,
                         );
                     }

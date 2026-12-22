@@ -43,6 +43,7 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
     WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
+    point,
     popup::PopupOptions,
     px, size,
 };
@@ -258,6 +259,7 @@ impl WaylandSurfaceState {
                 xdg_popup,
                 options: options.clone(),
                 next_reposition_token: Cell::new(0),
+                position: Cell::new(Point::default()),
             }));
         }
 
@@ -328,6 +330,8 @@ pub struct WaylandPopupSurfaceState {
     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
     options: PopupOptions,
     next_reposition_token: Cell<u32>,
+    /// Relative to the parent's window geometry.
+    position: Cell<Point<Pixels>>,
 }
 
 fn build_popup_positioner(
@@ -1017,6 +1021,27 @@ impl WaylandWindowStatePtr {
         self.state.borrow().handle
     }
 
+    /// This window, or for a popup the first window under it that isn't a popup.
+    pub(super) fn below_popups(&self) -> Self {
+        let mut window = self.clone();
+        while let Some((_, parent)) = window.popup_offset_and_parent() {
+            window = parent;
+        }
+        window
+    }
+
+    /// For a popup, where its surface sits on its parent's surface.
+    pub(super) fn popup_offset_and_parent(&self) -> Option<(Point<Pixels>, Self)> {
+        let state = self.state.borrow();
+        let WaylandSurfaceState::Popup(popup) = &state.surface_state else {
+            return None;
+        };
+        let parent = state.parent.clone()?;
+        let offset =
+            popup.position.get() + parent.window_geometry().origin - self.window_geometry().origin;
+        Some((offset, parent))
+    }
+
     pub fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
     }
@@ -1505,7 +1530,15 @@ impl WaylandWindowStatePtr {
         match event {
             // Only the size is needed, the position is the compositor's. The following
             // xdg_surface.configure applies the change.
-            xdg_popup::Event::Configure { width, height, .. } => {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let WaylandSurfaceState::Popup(popup) = &self.state.borrow().surface_state {
+                    popup.position.set(point(px(x as f32), px(y as f32)));
+                }
                 let size = if width <= 0 || height <= 0 {
                     None
                 } else {
