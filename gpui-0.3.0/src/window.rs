@@ -6720,7 +6720,7 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         if cx.is_window_blocked(self.handle.id) {
             if matches!(event, PlatformInput::MouseDown(_))
-                && let Some(modal) = cx.blocking_modal_for(self.handle.id)
+                && let Some(modal) = cx.blocking_window_for(self.handle.id)
             {
                 cx.defer(move |cx| {
                     modal
@@ -9068,7 +9068,7 @@ mod tests {
         RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
         SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
         TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        WindowAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
 
@@ -12537,6 +12537,66 @@ mod tests {
 
         click(cx, a.into());
         assert_eq!(a_clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn dialogs_block_every_window_behind_them(cx: &mut TestAppContext) {
+        let open = |cx: &mut TestAppContext, parent: AnyWindowHandle, kind: WindowKind| {
+            let options = WindowOptions {
+                parent: Some(parent),
+                kind,
+                ..Default::default()
+            };
+            let window = cx
+                .update_window(parent, |_, _, cx| {
+                    cx.open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
+                        .unwrap()
+                })
+                .unwrap();
+            cx.run_until_parked();
+            AnyWindowHandle::from(window)
+        };
+        let close = |cx: &mut TestAppContext, window: AnyWindowHandle| {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let assert_enabled = |cx: &mut TestAppContext, windows: &[AnyWindowHandle], expected| {
+            for window in windows {
+                let enabled = cx
+                    .update_window(*window, |_, window, _| {
+                        window.platform_window.as_test().unwrap().0.lock().enabled
+                    })
+                    .unwrap();
+                assert_eq!(enabled, expected);
+            }
+        };
+
+        let main: AnyWindowHandle = cx.add_window(|_, _| EmptyView).into();
+        let unrelated: AnyWindowHandle = cx.add_window(|_, _| EmptyView).into();
+        let panel = open(cx, main, WindowKind::Floating);
+        assert_enabled(cx, &[main, unrelated, panel], true);
+
+        let first = open(cx, panel, WindowKind::Dialog);
+        let second = open(cx, panel, WindowKind::Dialog);
+        assert_enabled(cx, &[main, panel], false);
+        assert_enabled(cx, &[unrelated, first, second], true);
+        close(cx, first);
+        assert_enabled(cx, &[main, panel], false);
+        close(cx, second);
+        assert_enabled(cx, &[main, panel], true);
+
+        let nested_panel = open(cx, panel, WindowKind::Floating);
+        let orphan = open(cx, panel, WindowKind::Dialog);
+        close(cx, panel);
+        assert_enabled(cx, &[main], false);
+        close(cx, orphan);
+        assert_enabled(cx, &[main], true);
+
+        let dialog = open(cx, nested_panel, WindowKind::Dialog);
+        assert_enabled(cx, &[main, nested_panel], false);
+        close(cx, dialog);
+        assert_enabled(cx, &[main, nested_panel, unrelated], true);
     }
 }
 

@@ -3150,8 +3150,8 @@ pub enum WindowKind {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
-    /// A window that appears on top of its parent window and blocks interaction with it
-    /// until the modal window is closed
+    /// A window that appears on top of its parent window. Until it closes, it blocks interaction
+    /// with its parent, the parent's parent and so on.
     Dialog,
 }
 

@@ -25,6 +25,7 @@ pub(crate) struct TestWindowState {
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
     pub(crate) edited: bool,
+    pub(crate) enabled: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
@@ -129,6 +130,7 @@ impl TestWindow {
             renderer,
             title: Default::default(),
             edited: false,
+            enabled: true,
             document_path: None,
             previewed_file: None,
             should_close_handler: None,
@@ -516,6 +518,10 @@ impl PlatformWindow for TestWindow {
             .upgrade()
             .unwrap()
             .set_active_window(Some(self.clone()))
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.0.lock().enabled = enabled;
     }
 
     fn is_active(&self) -> bool {

@@ -29,7 +29,13 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, wm_supports};
@@ -382,6 +388,7 @@ impl X11WindowState {
 pub(crate) struct X11WindowStatePtr {
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+    blocked: Rc<Cell<bool>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
@@ -1081,6 +1088,7 @@ impl X11Window {
                 is_bgr,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            blocked: Rc::default(),
             xcb: xcb.clone(),
             x_window,
         };
@@ -1339,8 +1347,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn is_blocked(&self) -> bool {
-        let state = self.state.borrow();
-        !state.children.is_empty()
+        self.blocked.get()
     }
 
     pub fn close(&self) {
@@ -1376,9 +1383,6 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
-            return;
-        }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -1828,6 +1832,10 @@ impl PlatformWindow for X11Window {
         _answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         None
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.0.blocked.set(!enabled);
     }
 
     fn activate(&self) {

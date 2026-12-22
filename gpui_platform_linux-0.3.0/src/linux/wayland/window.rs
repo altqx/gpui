@@ -10,7 +10,7 @@ use std::{
 
 use calloop::ping::Ping;
 use futures::channel::oneshot::Receiver;
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
@@ -111,7 +111,7 @@ pub struct WaylandWindowState {
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
-    children: FxHashMap<ObjectId, bool>,
+    children: FxHashSet<ObjectId>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     is_resizable: bool,
@@ -250,9 +250,7 @@ impl WaylandSurfaceState {
                 xdg_popup.grab(&seat, serial);
             }
 
-            // Non-blocking: the parent keeps its input so it can dismiss the popup on
-            // clicks in its own window.
-            parent.add_child(surface.id(), false);
+            parent.add_child(surface.id());
 
             return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
                 xdg_surface,
@@ -283,7 +281,7 @@ impl WaylandSurfaceState {
             });
 
             if let Some(parent) = parent.as_ref() {
-                parent.add_child(surface.id(), true);
+                parent.add_child(surface.id());
             }
 
             dialog
@@ -558,6 +556,7 @@ pub struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<RefCell<Callbacks>>,
     frame_loop: Rc<Cell<FrameLoop>>,
+    blocked: Rc<Cell<bool>>,
     frame_ping: Ping,
 }
 
@@ -636,7 +635,7 @@ impl WaylandWindowState {
         Ok(Self {
             surface_state,
             parent,
-            children: FxHashMap::default(),
+            children: FxHashSet::default(),
             surface,
             app_id: options.app_id,
             is_resizable: options.is_resizable,
@@ -1006,6 +1005,7 @@ impl WaylandWindow {
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
+            blocked: Rc::default(),
             frame_ping,
         });
 
@@ -1075,14 +1075,13 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
-    pub fn add_child(&self, child: ObjectId, blocking: bool) {
+    pub fn add_child(&self, child: ObjectId) {
         let mut state = self.state.borrow_mut();
-        state.children.insert(child, blocking);
+        state.children.insert(child);
     }
 
     pub fn is_blocked(&self) -> bool {
-        let state = self.state.borrow();
-        state.children.values().any(|&blocking| blocking)
+        self.blocked.get()
     }
 
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
@@ -1737,7 +1736,7 @@ impl WaylandWindowStatePtr {
         // Closing is deferred to a task, which can run after the client is dropped by a switch to
         // headless mode. The client's window map, and so any child window, is gone with it.
         let client = state.client.try_get_client();
-        let children = state.children.keys().cloned().collect::<Vec<_>>();
+        let children = state.children.iter().cloned().collect::<Vec<_>>();
         drop(state);
 
         if let Some(client) = client {
@@ -1758,9 +1757,6 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
-            return;
-        }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -2067,6 +2063,10 @@ impl PlatformWindow for WaylandWindow {
         _answers: &[PromptButton],
     ) -> Option<Receiver<usize>> {
         None
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.0.blocked.set(!enabled);
     }
 
     fn activate(&self) {

@@ -475,12 +475,6 @@ impl WindowsWindow {
             .then(|| named_owner.unwrap_or_else(|| unsafe { GetActiveWindow() }))
             .filter(|hwnd| !hwnd.is_invalid());
         let parent_hwnd = owner_hwnd.filter(|_| params.kind == WindowKind::Dialog);
-        if let Some(parent_window) = parent_hwnd {
-            // Disable the parent window to make this dialog modal
-            unsafe {
-                EnableWindow(parent_window, false).as_bool();
-            };
-        }
         let hide_title_bar = params
             .titlebar
             .as_ref()
