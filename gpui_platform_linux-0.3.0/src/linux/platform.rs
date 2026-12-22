@@ -27,6 +27,8 @@ use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use crate::linux::file_chooser::{open_filters, session_save_file};
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
     select_backend,
@@ -39,7 +41,7 @@ use gpui::{
     WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, px};
+use gpui::{NewPathPromptOptions, NewPathPromptResponse, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -53,7 +55,7 @@ pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-const FILE_PICKER_PORTAL_MISSING: &str =
+pub(crate) const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
 #[derive(Default)]
@@ -830,22 +832,29 @@ impl Platform for LinuxPlatform {
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
             .spawn(async move {
-                let title = if options.directories {
+                let title = options.title.as_deref().unwrap_or(if options.directories {
                     "Open Folder"
                 } else {
                     "Open File"
-                };
+                });
+                let filters = open_filters(&options.filters);
 
-                let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                let request = ashpd::desktop::file_chooser::OpenFileRequest::default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
-                    .send()
-                    .await
-                {
+                    .current_filter(filters.get(options.default_filter).cloned())
+                    .filters(filters);
+                let request = match options.directory {
+                    Some(directory) => request
+                        .current_folder(directory)
+                        .expect("pathbuf should not be nul terminated"),
+                    None => request,
+                };
+                let request = match request.send().await {
                     Ok(request) => request,
                     Err(err) => {
                         let result = match err {
@@ -935,6 +944,24 @@ impl Platform for LinuxPlatform {
             })
             .detach();
 
+        done_rx
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn prompt_for_new_path_with(
+        &self,
+        options: NewPathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<NewPathPromptResponse>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let identifier = self.connection.borrow().window_identifier();
+        self.foreground_executor()
+            .spawn(async move {
+                let identifier = identifier.await;
+                let parent = identifier.as_ref().map(ToString::to_string);
+                let result = session_save_file(parent.as_deref().unwrap_or(""), options).await;
+                done_tx.send(result).ok();
+            })
+            .detach();
         done_rx
     }
 

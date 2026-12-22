@@ -86,7 +86,7 @@ pub(super) async fn monitor_power_mode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyhow::Context as _;
     use futures::channel::mpsc;
@@ -97,14 +97,14 @@ mod tests {
         time::Duration,
     };
 
-    struct TestBus(Child);
+    pub(crate) struct TestBus(Child);
 
     impl TestBus {
         #[expect(
             clippy::disallowed_methods,
             reason = "this integration test owns and reaps a real D-Bus daemon"
         )]
-        fn start() -> anyhow::Result<(Self, String)> {
+        pub(crate) fn start() -> anyhow::Result<(Self, String)> {
             let child = gpui_util::new_std_command("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())

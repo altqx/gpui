@@ -843,7 +843,25 @@ impl Platform for WindowsPlatform {
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_save_dialog(directory, suggested_name, Some(window))
+            let options = NewPathPromptOptions {
+                directory,
+                suggested_name,
+                ..Default::default()
+            };
+            Ok(file_save_dialog(options, Some(window))?.map(|response| response.path))
+        })
+    }
+
+    fn prompt_for_new_path_with(
+        &self,
+        options: NewPathPromptOptions,
+    ) -> Receiver<Result<Option<NewPathPromptResponse>>> {
+        let owner = self
+            .find_current_active_window()
+            .and_then(|hwnd| self.window_from_hwnd(hwnd))
+            .map(|window| window.dialog_owner.clone());
+        crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
+            file_save_dialog(options, Some(window))
         })
     }
 
@@ -1651,20 +1669,29 @@ fn file_open_dialog(
     let folder_dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
 
-    let mut dialog_options = FOS_FILEMUSTEXIST;
+    let mut dialog_options = if options.directories {
+        FOS_PICKFOLDERS
+    } else {
+        FOS_FILEMUSTEXIST
+    };
     if options.multiple {
         dialog_options |= FOS_ALLOWMULTISELECT;
     }
-    if options.directories {
-        dialog_options |= FOS_PICKFOLDERS;
-    }
+    add_dialog_options(&folder_dialog, dialog_options)?;
 
     unsafe {
-        folder_dialog.SetOptions(dialog_options)?;
-
         if let Some(prompt) = options.prompt {
             let prompt: &str = &prompt;
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+        }
+        if let Some(title) = options.title {
+            folder_dialog.SetTitle(&HSTRING::from(title.as_ref()))?;
+        }
+        if let Some(directory) = options.directory {
+            set_dialog_folder(&folder_dialog, &directory);
+        }
+        if !options.directories {
+            set_dialog_filters(&folder_dialog, &options.filters, options.default_filter)?;
         }
 
         if let Err(error) = folder_dialog.Show(window) {
@@ -1684,38 +1711,98 @@ fn file_open_dialog(
     let mut paths = Vec::with_capacity(file_count as usize);
     for i in 0..file_count {
         let item = unsafe { results.GetItemAt(i)? };
-        let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
-        paths.push(PathBuf::from(path));
+        paths.push(shell_item_path(&item)?);
     }
 
     Ok(Some(paths))
 }
 
-fn file_save_dialog(
-    directory: PathBuf,
-    suggested_name: Option<String>,
-    window: Option<HWND>,
-) -> Result<Option<PathBuf>> {
-    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty()
-        && let Some(full_path) = directory
-            .canonicalize()
-            .context("failed to canonicalize directory")
-            .log_err()
-    {
-        let full_path = dunce::simplified(&full_path);
-        let full_path_string = full_path.display().to_string();
-        let path_item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path_string), None)? };
-        unsafe {
-            dialog
-                .SetFolder(&path_item)
-                .context("failed to set dialog folder")
-                .log_err()
-        };
+/// Keeps the dialog's own defaults and limits it to items that have a file system path.
+fn add_dialog_options(dialog: &IFileDialog, options: FILEOPENDIALOGOPTIONS) -> Result<()> {
+    // SAFETY: `dialog` is a live COM object on this thread.
+    unsafe {
+        let defaults = dialog.GetOptions()?;
+        dialog.SetOptions(defaults | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | options)?;
     }
+    Ok(())
+}
 
-    if let Some(suggested_name) = suggested_name {
+fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
+    // SAFETY: `item` is a live shell item, and the string it returns is freed once, after its use.
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as _));
+        Ok(PathBuf::from(path?))
+    }
+}
+
+/// The dialog still opens, in the folder Windows picks, when `directory` can't be used.
+fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) {
+    if directory.as_os_str().is_empty() {
+        return;
+    }
+    let set_folder = || -> Result<()> {
+        // `canonicalize` turns network paths into `\\?\UNC\…`, which the shell may not accept.
+        let full_path = HSTRING::from(std::path::absolute(directory)?.as_path());
+        // SAFETY: `full_path` and `dialog` outlive both calls, and COM is initialized on this thread.
+        unsafe {
+            let folder: IShellItem = SHCreateItemFromParsingName(&full_path, None)?;
+            dialog.SetFolder(&folder)?;
+        }
+        Ok(())
+    };
+    set_folder()
+        .context("failed to set dialog folder")
+        .log_err();
+}
+
+fn set_dialog_filters(
+    dialog: &IFileDialog,
+    filters: &[PathPromptFilter],
+    default_filter: usize,
+) -> Result<()> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    let names_and_specs: Vec<(HSTRING, HSTRING)> = filters
+        .iter()
+        .map(|filter| {
+            (
+                HSTRING::from(filter.name.as_ref()),
+                HSTRING::from(filter.patterns.join(";")),
+            )
+        })
+        .collect();
+    let specs: Vec<Common::COMDLG_FILTERSPEC> = names_and_specs
+        .iter()
+        .map(|(name, spec)| Common::COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    // SAFETY: `specs` points into `names_and_specs`, which lives past the calls that copy it.
+    unsafe {
+        dialog.SetFileTypes(&specs)?;
+        dialog.SetFileTypeIndex(default_filter.min(filters.len() - 1) as u32 + 1)?;
+    }
+    Ok(())
+}
+
+fn filter_extension(filter: &PathPromptFilter) -> Option<&str> {
+    let extension = filter.patterns.first()?.strip_prefix("*.")?;
+    (!extension.is_empty() && !extension.contains(['*', '?'])).then_some(extension)
+}
+
+fn file_save_dialog(
+    options: NewPathPromptOptions,
+    window: Option<HWND>,
+) -> Result<Option<NewPathPromptResponse>> {
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+    add_dialog_options(&dialog, FOS_OVERWRITEPROMPT)?;
+    set_dialog_folder(&dialog, &options.directory);
+
+    if let Some(suggested_name) = options.suggested_name {
         unsafe {
             dialog
                 .SetFileName(&HSTRING::from(suggested_name))
@@ -1725,10 +1812,25 @@ fn file_save_dialog(
     }
 
     unsafe {
-        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: windows::core::w!("All files"),
-            pszSpec: windows::core::w!("*.*"),
-        }])?;
+        if let Some(title) = options.title {
+            dialog.SetTitle(&HSTRING::from(title.as_ref()))?;
+        }
+        if options.filters.is_empty() {
+            dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::w!("All files"),
+                pszSpec: windows::core::w!("*.*"),
+            }])?;
+        } else {
+            set_dialog_filters(&dialog, &options.filters, options.default_filter)?;
+            // Once a default extension is set, the dialog keeps it in step with the file type.
+            if let Some(extension) = options
+                .filters
+                .get(options.default_filter)
+                .and_then(filter_extension)
+            {
+                dialog.SetDefaultExtension(&HSTRING::from(extension))?;
+            }
+        }
         if let Err(error) = dialog.Show(window) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);
@@ -1736,14 +1838,16 @@ fn file_save_dialog(
             return Err(error.into());
         }
     }
-    let shell_item = unsafe { dialog.GetResult()? };
-    let file_path_string = unsafe {
-        let pwstr = shell_item.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let string = pwstr.to_string()?;
-        CoTaskMemFree(Some(pwstr.0 as _));
-        string
+    let path = shell_item_path(&unsafe { dialog.GetResult()? })?;
+    let filter = if options.filters.is_empty() {
+        None
+    } else {
+        // SAFETY: `dialog` is a live COM object on this thread. The index counts from 1.
+        unsafe { dialog.GetFileTypeIndex() }
+            .log_err()
+            .and_then(|index| (index as usize).checked_sub(1))
     };
-    Ok(Some(PathBuf::from(file_path_string)))
+    Ok(Some(NewPathPromptResponse { path, filter }))
 }
 
 fn load_icon() -> Result<HICON> {

@@ -490,6 +490,23 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    fn prompt_for_new_path_with(
+        &self,
+        options: NewPathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<NewPathPromptResponse>>> {
+        let path = self.prompt_for_new_path(&options.directory, options.suggested_name.as_deref());
+        let (tx, rx) = oneshot::channel();
+        self.foreground_executor()
+            .spawn(async move {
+                if let Ok(result) = path.await {
+                    let response = result
+                        .map(|path| path.map(|path| NewPathPromptResponse { path, filter: None }));
+                    tx.send(response).ok();
+                }
+            })
+            .detach();
+        rx
+    }
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
@@ -3204,7 +3221,7 @@ pub enum TextRenderingMode {
 }
 
 /// The options that can be configured for a file dialog prompt
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
     pub files: bool,
@@ -3214,6 +3231,48 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// The title of the dialog. The platform picks one when this is `None`.
+    pub title: Option<SharedString>,
+    /// The folder the dialog opens in. The platform picks one when this is `None`.
+    pub directory: Option<PathBuf>,
+    /// The file types the user can pick from. Every file is shown when this is empty.
+    pub filters: Vec<PathPromptFilter>,
+    /// The index in `filters` of the file type that is selected first.
+    pub default_filter: usize,
+}
+
+/// A file type the user can pick in a file dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathPromptFilter {
+    /// The name shown to the user.
+    pub name: SharedString,
+    /// Glob patterns such as `*.txt`, matched without regard to case.
+    pub patterns: Vec<SharedString>,
+}
+
+/// The options for a dialog that asks where to save a file.
+#[derive(Clone, Debug, Default)]
+pub struct NewPathPromptOptions {
+    /// The title of the dialog. The platform picks one when this is `None`.
+    pub title: Option<SharedString>,
+    /// The folder the dialog opens in.
+    pub directory: PathBuf,
+    /// The file name the dialog starts with.
+    pub suggested_name: Option<String>,
+    /// The file types the user can pick from.
+    pub filters: Vec<PathPromptFilter>,
+    /// The index in `filters` of the file type that is selected first.
+    pub default_filter: usize,
+}
+
+/// Where the user chose to save a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPathPromptResponse {
+    /// The chosen path. Windows adds the extension of the chosen file type; other platforms
+    /// return the name as the user typed it.
+    pub path: PathBuf,
+    /// The index of the chosen file type, if the platform reports it.
+    pub filter: Option<usize>,
 }
 
 /// What kind of prompt styling to show
