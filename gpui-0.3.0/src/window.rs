@@ -178,7 +178,7 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
-        if inner.draw_phase == DrawPhase::None {
+        if matches!(inner.draw_phase, DrawPhase::None | DrawPhase::Focus) {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner);
             let became_dirty = !inner.dirty;
@@ -4389,6 +4389,7 @@ impl Window {
         if previous_focus_path != current_focus_path
             || previous_window_active != current_window_active
         {
+            self.record_entities_accessed(cx);
             if !previous_focus_path.is_empty() && current_focus_path.is_empty() {
                 self.focus_lost_path = previous_focus_path.clone();
                 self.focus_lost_listeners
@@ -9116,6 +9117,101 @@ mod tests {
             dialog_origin(point(px(-900.), px(-700.))),
             point(px(0.), px(0.))
         );
+    }
+
+    struct FocusReporter {
+        focus: FocusHandle,
+        detached: FocusHandle,
+        said: &'static str,
+        drawn: Vec<&'static str>,
+        shown: bool,
+        _subscriptions: Vec<crate::Subscription>,
+    }
+
+    impl FocusReporter {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let say = |this: &mut Self, word, cx: &mut Context<Self>| {
+                this.said = word;
+                cx.notify();
+            };
+            let subscriptions = vec![
+                cx.on_focus(&focus, window, move |this, _, cx| say(this, "focus", cx)),
+                cx.on_blur(&focus, window, move |this, _, cx| say(this, "blur", cx)),
+                cx.on_focus_lost(window, move |this, window, cx| {
+                    window.focus(&this.detached.clone(), cx);
+                    say(this, "lost", cx);
+                }),
+            ];
+            Self {
+                focus,
+                detached: cx.focus_handle(),
+                said: "",
+                drawn: Vec::new(),
+                shown: true,
+                _subscriptions: subscriptions,
+            }
+        }
+    }
+
+    impl Render for FocusReporter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.drawn.push(self.said);
+            div().when(self.shown, |this| {
+                this.child(div().track_focus(&self.focus))
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn a_notify_from_a_focus_listener_draws_once_more_and_reaches_observers(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(FocusReporter::new);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|window, cx| {
+            window.activate_window();
+            let observed = observed.clone();
+            cx.observe(&view, move |view, cx| {
+                observed.borrow_mut().push(view.read(cx).said)
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.drawn.last().copied()),
+            Some("focus")
+        );
+
+        let mut change =
+            |change: fn(&mut FocusReporter, &mut Window, &mut Context<FocusReporter>)| {
+                view.update(cx, |view, _| view.drawn.clear());
+                observed.borrow_mut().clear();
+                cx.update(|window, cx| view.update(cx, |view, cx| change(view, window, cx)));
+                cx.run_until_parked();
+                let drawn = view.read_with(cx, |view, _| view.drawn.clone());
+                (drawn, observed.borrow().last().copied())
+            };
+        assert_eq!(
+            change(|_, window, cx| window.blur(cx)),
+            (vec!["focus", "blur"], Some("blur"))
+        );
+        assert_eq!(
+            change(|view, window, cx| window.focus(&view.focus.clone(), cx)),
+            (vec!["blur", "focus"], Some("focus"))
+        );
+        assert_eq!(
+            change(|view, _, cx| {
+                view.shown = false;
+                cx.notify();
+            }),
+            (vec!["focus", "blur"], Some("blur"))
+        );
+
+        let first_shown = cx.update(|window, cx| window.replace_root(cx, FocusReporter::new));
+        cx.run_until_parked();
+        first_shown.read_with(cx, |view, _| assert_eq!(view.drawn, ["", "focus"]));
     }
 
     #[gpui::test]
