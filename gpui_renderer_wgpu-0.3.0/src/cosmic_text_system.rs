@@ -904,6 +904,7 @@ impl CosmicTextSystemState {
             }
             offs = run_end;
         }
+        mark_right_to_left(text, &mut attrs_list);
 
         let line = ShapeLine::new(
             &mut self.font_system,
@@ -959,8 +960,9 @@ impl CosmicTextSystemState {
         let mut whole_pixel_pen = 0.0_f32;
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in glyphs_in_visual_order {
-            let mut font_id = Some(FontId(glyph.metadata));
-            if self.loaded_font(FontId(glyph.metadata)).font.id() != glyph.font_id {
+            let requested_font_id = FontId(glyph.metadata & !RIGHT_TO_LEFT);
+            let mut font_id = Some(requested_font_id);
+            if self.loaded_font(requested_font_id).font.id() != glyph.font_id {
                 font_id = match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => Some(resolved_id),
                     Err(error) => {
@@ -1116,6 +1118,41 @@ fn contains_paragraph_separator(text: &str) -> bool {
     }
 
     !text.is_ascii() && text.chars().any(is_paragraph_separator)
+}
+
+/// cosmic-text's shape run cache compares metadata but not the direction a word was shaped in.
+const RIGHT_TO_LEFT: usize = 1 << (usize::BITS - 1);
+
+fn mark_right_to_left(text: &str, attrs_list: &mut AttrsList) {
+    if !text.chars().any(starts_right_to_left) {
+        return;
+    }
+    let levels = unicode_bidi::BidiInfo::new(text, None).levels;
+    let mut marked = Vec::new();
+    for (range, attrs) in attrs_list.spans_iter() {
+        let mut start = range.start;
+        for run in levels[range.clone()].chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
+            let end = start + run.len();
+            if run[0].is_rtl() {
+                marked.push((start..end, attrs.clone()));
+            }
+            start = end;
+        }
+    }
+    for (range, attrs) in marked {
+        let attrs = attrs.as_attrs();
+        let metadata = attrs.metadata | RIGHT_TO_LEFT;
+        attrs_list.add_span(range, &attrs.metadata(metadata));
+    }
+}
+
+fn starts_right_to_left(character: char) -> bool {
+    use unicode_bidi::BidiClass::{AL, R, RLE, RLI, RLO};
+    character >= '\u{590}'
+        && matches!(
+            unicode_bidi::bidi_class(character),
+            AL | R | RLE | RLI | RLO
+        )
 }
 
 fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
@@ -1957,6 +1994,34 @@ mod tests {
         for (line, expected) in lines.iter().zip(&expected) {
             assert_eq!(&format!("{:?}", layout_text(&warm, line)?), expected, "{line}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn words_cached_in_one_direction_are_not_drawn_in_the_other() -> Result<()> {
+        for (first, then) in [
+            ("\u{202e}20\u{202c}", "20"),
+            ("20", "\u{202e}20\u{202c}"),
+            ("20 \u{202e}20\u{202c}", "\u{202e}20\u{202c} 20"),
+            ("( a", "( \u{5d0}"),
+        ] {
+            let expected = layout_text(&text_system()?, then)?;
+            let warm = text_system()?;
+            layout_text(&warm, first)?;
+            assert_eq!(
+                format!("{:?}", layout_text(&warm, then)?),
+                format!("{expected:?}"),
+                "{then:?} after {first:?}"
+            );
+        }
+        let layout = layout_text(&text_system()?, "20 \u{202e}20\u{202c}")?;
+        let glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
+        let digits: Vec<_> = glyphs
+            .filter(|glyph| matches!(glyph.index, 0 | 1 | 6 | 7))
+            .map(|glyph| glyph.id)
+            .collect();
+        assert_eq!(digits.len(), 4);
+        assert_eq!((digits[0], digits[1]), (digits[3], digits[2]));
         Ok(())
     }
 
