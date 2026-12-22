@@ -3807,6 +3807,13 @@ pub(crate) fn clear_active_tooltip(
     }
 }
 
+fn cancel_pending_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>) -> bool {
+    active_tooltip
+        .borrow_mut()
+        .take_if(|tooltip| matches!(tooltip, ActiveTooltip::WaitingForShow { .. }))
+        .is_some()
+}
+
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
@@ -3873,7 +3880,10 @@ pub(crate) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
-            if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+            // A press can open a menu under the pointer, so a pending tooltip would cover it.
+            if !cancel_pending_tooltip(&active_tooltip)
+                && !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window))
+            {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
             }
         }
@@ -3922,13 +3932,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &ScrollEvent, _phase, window: &mut Window, _cx| {
             // Scrolling moves content under a still pointer, so a pending tooltip would otherwise
             // be shown over whatever element ends up beneath it.
-            let is_waiting_for_show = matches!(
-                active_tooltip.borrow().as_ref(),
-                Some(ActiveTooltip::WaitingForShow { .. })
-            );
-            if is_waiting_for_show {
-                active_tooltip.borrow_mut().take();
-            } else if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+            if !cancel_pending_tooltip(&active_tooltip)
+                && !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window))
+            {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
             }
         }
@@ -5276,38 +5282,46 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_waiting_for_show_is_cancelled_by_scroll() {
-        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+    fn tooltip_waiting_for_show_is_cancelled_by_scroll_and_press() {
+        let position = point(px(10.), px(10.));
+        let scroll = ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        }
+        .to_platform_input();
+        let press = MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }
+        .to_platform_input();
 
-        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
-        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
-        assert!(matches!(
-            active_tooltip.borrow().as_ref(),
-            Some(ActiveTooltip::WaitingForShow { .. })
-        ));
+        for event in [scroll, press] {
+            let (mut test_app, any_window, captured_active_tooltip) =
+                setup_tooltip_owner_test(None);
 
-        test_app
-            .update_window(any_window, |_, window, cx| {
-                window.dispatch_event(
-                    ScrollEvent {
-                        position: point(px(10.), px(10.)),
-                        delta: ScrollDelta::Lines(point(0., -1.)),
-                        ..Default::default()
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-            })
-            .unwrap();
+            let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+            let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+            assert!(matches!(
+                active_tooltip.borrow().as_ref(),
+                Some(ActiveTooltip::WaitingForShow { .. })
+            ));
 
-        assert!(active_tooltip.borrow().is_none());
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+            assert!(active_tooltip.borrow().is_none());
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-        test_app.run_until_parked();
-
-        assert!(active_tooltip.borrow().is_none());
+            test_app
+                .dispatcher
+                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            test_app.run_until_parked();
+            assert!(active_tooltip.borrow().is_none());
+        }
     }
 
     #[test]
