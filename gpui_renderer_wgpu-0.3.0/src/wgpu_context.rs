@@ -4,6 +4,7 @@ use crate::{WgpuRenderer, WgpuSurfaceConfig};
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
+use crate::wgpu_renderer::SharedPipelines;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    shared_pipelines: Arc<SharedPipelines>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -319,6 +321,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            shared_pipelines: Arc::default(),
         }
     }
 
@@ -336,6 +339,10 @@ impl WgpuContext {
                 None
             }
         }
+    }
+
+    pub(crate) fn shared_pipelines(&self) -> Arc<SharedPipelines> {
+        Arc::clone(&self.shared_pipelines)
     }
 
     pub fn supports_transient_attachments(&self) -> bool {
@@ -430,6 +437,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            shared_pipelines: Arc::default(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
