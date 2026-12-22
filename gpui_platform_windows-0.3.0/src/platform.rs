@@ -1794,6 +1794,62 @@ fn filter_extension(filter: &PathPromptFilter) -> Option<&str> {
     (!extension.is_empty() && !extension.contains(['*', '?'])).then_some(extension)
 }
 
+/// Windows only does this itself when the dialog starts on a file type with an extension.
+#[implement(IFileDialogEvents)]
+struct ExtensionFollowsFileType {
+    extensions: Vec<HSTRING>,
+}
+
+impl IFileDialogEvents_Impl for ExtensionFollowsFileType_Impl {
+    fn OnTypeChange(&self, dialog: Ref<IFileDialog>) -> windows::core::Result<()> {
+        let dialog = dialog.ok()?;
+        // SAFETY: Windows passes the live dialog, on the thread that shows it.
+        unsafe {
+            let index = dialog.GetFileTypeIndex()? as usize;
+            if let Some(extension) = index.checked_sub(1).and_then(|i| self.extensions.get(i)) {
+                dialog.SetDefaultExtension(extension)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn OnFileOk(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnFolderChanging(
+        &self,
+        _: Ref<IFileDialog>,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnFolderChange(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnShareViolation(
+        &self,
+        _: Ref<IFileDialog>,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<FDE_SHAREVIOLATION_RESPONSE> {
+        Ok(FDESVR_DEFAULT)
+    }
+
+    fn OnOverwrite(
+        &self,
+        _: Ref<IFileDialog>,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<FDE_OVERWRITE_RESPONSE> {
+        Ok(FDEOR_DEFAULT)
+    }
+}
+
 fn file_save_dialog(
     options: NewPathPromptOptions,
     window: Option<HWND>,
@@ -1829,6 +1885,14 @@ fn file_save_dialog(
                 .and_then(filter_extension)
             {
                 dialog.SetDefaultExtension(&HSTRING::from(extension))?;
+            } else {
+                let extensions = options.filters.iter().map(filter_extension);
+                let extensions = extensions.map(|it| HSTRING::from(it.unwrap_or_default()));
+                let events: IFileDialogEvents = ExtensionFollowsFileType {
+                    extensions: extensions.collect(),
+                }
+                .into();
+                dialog.Advise(&events)?;
             }
         }
         if let Err(error) = dialog.Show(window) {
