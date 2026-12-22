@@ -37,6 +37,51 @@ use crate::{
 
 const RUNTIME_ID_SIZE: usize = 5;
 
+fn to_i32(value: Option<usize>) -> i32 {
+    value.map_or(0, |value| value.try_into().unwrap_or(i32::MAX))
+}
+
+fn is_table(node: &Node) -> bool {
+    node.data().row_count().is_some() && node.data().column_count().is_some()
+}
+
+fn is_table_cell(node: &Node) -> bool {
+    node.data().row_index().is_some() && node.data().column_index().is_some()
+}
+
+fn containing_table<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    node.filtered_parent(&|parent| match filter(parent) {
+        FilterResult::Include if !is_table(parent) => FilterResult::ExcludeNode,
+        result => result,
+    })
+}
+
+fn table_parts<'a>(
+    table: &Node<'a>,
+    is_part: impl Fn(&Node) -> bool,
+) -> impl Iterator<Item = Node<'a>> {
+    table.filtered_children(move |child| match filter(child) {
+        FilterResult::Include if !is_part(child) => FilterResult::ExcludeNode,
+        result => result,
+    })
+}
+
+fn is_column_header(node: &Node) -> bool {
+    node.role() == Role::ColumnHeader
+}
+
+fn elements<'a>(nodes: impl Iterator<Item = Node<'a>>, context: &Arc<Context>) -> *mut SAFEARRAY {
+    let elements: Vec<IUnknown> = nodes
+        .map(|node| {
+            context
+                .get_or_create_platform_node(node.id())
+                .into_interface::<IRawElementProviderSimple>()
+                .into()
+        })
+        .collect();
+    safe_array_from_com_slice(&elements)
+}
+
 fn runtime_id_from_node_id(id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
     static_assertions::assert_eq_size!(NodeId, u128);
     let id: u128 = id.into();
@@ -731,6 +776,38 @@ impl NodeWrapper<'_> {
         self.node.is_dialog()
     }
 
+    fn is_table(&self) -> bool {
+        is_table(self.node)
+    }
+
+    fn row_count(&self) -> i32 {
+        to_i32(self.node.data().row_count())
+    }
+
+    fn column_count(&self) -> i32 {
+        to_i32(self.node.data().column_count())
+    }
+
+    fn is_table_cell(&self) -> bool {
+        is_table_cell(self.node) && containing_table(self.node).is_some()
+    }
+
+    fn row_index(&self) -> i32 {
+        to_i32(self.node.data().row_index())
+    }
+
+    fn column_index(&self) -> i32 {
+        to_i32(self.node.data().column_index())
+    }
+
+    fn row_span(&self) -> i32 {
+        to_i32(self.node.data().row_span().or(Some(1)))
+    }
+
+    fn column_span(&self) -> i32 {
+        to_i32(self.node.data().column_span().or(Some(1)))
+    }
+
     fn is_window_pattern_supported(&self) -> bool {
         self.node.is_dialog()
     }
@@ -799,7 +876,11 @@ fn enqueue_property_change(
     ISelectionProvider,
     ITextProvider,
     IExpandCollapseProvider,
-    IWindowProvider
+    IWindowProvider,
+    IGridProvider,
+    ITableProvider,
+    IGridItemProvider,
+    ITableItemProvider
 )]
 pub(crate) struct PlatformNode {
     pub(crate) context: Weak<Context>,
@@ -1525,6 +1606,74 @@ patterns! {
 
         fn IsTopmost(&self) -> Result<BOOL> {
             Err(not_supported())
+        }
+    )),
+    (UIA_GridPatternId, IGridProvider, IGridProvider_Impl, is_table, (
+        (UIA_GridRowCountPropertyId, RowCount, row_count, i32),
+        (UIA_GridColumnCountPropertyId, ColumnCount, column_count, i32)
+    ), (
+        fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
+            self.resolve_with_context(|table, context| {
+                let data = table.data();
+                if !(0..to_i32(data.row_count())).contains(&row)
+                    || !(0..to_i32(data.column_count())).contains(&column)
+                {
+                    return Err(E_INVALIDARG.into());
+                }
+                table_parts(&table, is_table_cell)
+                    .find(|cell| {
+                        to_i32(cell.data().row_index()) == row
+                            && to_i32(cell.data().column_index()) == column
+                    })
+                    .map(|cell| context.get_or_create_platform_node(cell.id()).into_interface())
+                    .ok_or_else(Error::empty)
+            })
+        }
+    )),
+    (UIA_TablePatternId, ITableProvider, ITableProvider_Impl, is_table, (), (
+        fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+            Ok(safe_array_from_com_slice(&[]))
+        },
+
+        fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|table, context| {
+                Ok(elements(table_parts(&table, is_column_header), context))
+            })
+        },
+
+        fn RowOrColumnMajor(&self) -> Result<RowOrColumnMajor> {
+            Ok(RowOrColumnMajor_RowMajor)
+        }
+    )),
+    (UIA_GridItemPatternId, IGridItemProvider, IGridItemProvider_Impl, is_table_cell, (
+        (UIA_GridItemRowPropertyId, Row, row_index, i32),
+        (UIA_GridItemColumnPropertyId, Column, column_index, i32),
+        (UIA_GridItemRowSpanPropertyId, RowSpan, row_span, i32),
+        (UIA_GridItemColumnSpanPropertyId, ColumnSpan, column_span, i32)
+    ), (
+        fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
+            self.resolve_with_context(|cell, context| {
+                containing_table(&cell)
+                    .map(|table| context.get_or_create_platform_node(table.id()).into_interface())
+                    .ok_or_else(|| E_FAIL.into())
+            })
+        }
+    )),
+    (UIA_TableItemPatternId, ITableItemProvider, ITableItemProvider_Impl, is_table_cell, (), (
+        fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            Ok(safe_array_from_com_slice(&[]))
+        },
+
+        fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|cell, context| {
+                let Some(table) = containing_table(&cell) else {
+                    return Err(E_FAIL.into());
+                };
+                let column = cell.data().column_index();
+                let headers = table_parts(&table, is_column_header)
+                    .filter(|header| header.data().column_index() == column);
+                Ok(elements(headers, context))
+            })
         }
     ))
 }
