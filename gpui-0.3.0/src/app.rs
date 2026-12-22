@@ -1969,6 +1969,13 @@ impl App {
         self.platform.primary_display()
     }
 
+    /// Returns the display the mouse pointer is on, or `None` if the platform can't tell.
+    ///
+    /// Works without an open window. Only Windows implements it.
+    pub fn display_under_mouse(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        self.platform.display_under_mouse()
+    }
+
     /// Returns whether `screen_capture_sources` may work.
     pub fn is_screen_capture_supported(&self) -> bool {
         self.platform.is_screen_capture_supported()

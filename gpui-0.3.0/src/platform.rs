@@ -420,6 +420,10 @@ pub trait Platform: 'static {
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
+    /// The display the mouse pointer is on, or `None` if the platform can't tell without a window.
+    fn display_under_mouse(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        None
+    }
     /// Registers the callback invoked when displays may have been added or
     /// removed, or a display's properties may have changed. GPUI rereads
     /// [`Self::displays`] to find out what changed, so calls may be spurious.

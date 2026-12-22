@@ -746,6 +746,10 @@ impl Platform for WindowsPlatform {
         WindowsDisplay::primary_monitor().map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
+    fn display_under_mouse(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        WindowsDisplay::under_mouse().map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
+    }
+
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state

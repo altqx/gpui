@@ -9,7 +9,7 @@ use windows::{
         Graphics::Gdi::*,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::USER_DEFAULT_SCREEN_DPI,
+            WindowsAndMessaging::{GetCursorPos, USER_DEFAULT_SCREEN_DPI},
         },
     },
     core::*,
@@ -91,6 +91,15 @@ impl WindowsDisplay {
             );
             return None;
         }
+        WindowsDisplay::new(Self::display_id_for_monitor(monitor))
+    }
+
+    pub(crate) fn under_mouse() -> Option<Self> {
+        let mut position = POINT::default();
+        // SAFETY: `position` outlives the call.
+        unsafe { GetCursorPos(&mut position) }.log_err()?;
+        // SAFETY: the call only reads its arguments.
+        let monitor = unsafe { MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST) };
         WindowsDisplay::new(Self::display_id_for_monitor(monitor))
     }
 
