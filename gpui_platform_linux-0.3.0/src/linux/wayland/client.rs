@@ -84,7 +84,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    window::{ImeInput, WaylandWindowStatePtr},
+    window::{ImeInput, WaylandWindowStatePtr, extract_states},
 };
 
 use crate::linux::{
@@ -1977,6 +1977,17 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ObjectId> for WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, surface_id) else {
             return;
         };
+
+        if let xdg_toplevel::Event::Configure { states, .. } = &event {
+            let activated = extract_states::<xdg_toplevel::State>(states)
+                .any(|state| state == xdg_toplevel::State::Activated);
+            if state
+                .keyboard_focus
+                .set_toplevel_activated(surface_id, activated)
+            {
+                state.defer_keyboard_focus_update(this.clone());
+            }
+        }
 
         drop(state);
         let should_close = window.handle_toplevel_event(event);
