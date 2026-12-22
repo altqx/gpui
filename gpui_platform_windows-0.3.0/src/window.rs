@@ -1760,65 +1760,16 @@ fn retrieve_window_placement(
     }
     placement.rcNormalPosition = if keep_default_origin {
         let RECT { left, top, .. } = placement.rcNormalPosition;
-        // SAFETY: `hwnd` is a live window of this thread.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let rect = RECT {
+        RECT {
             left,
             top,
             right: left + rect.right - rect.left,
             bottom: top + rect.bottom - rect.top,
-        };
-        match workspace_area(monitor) {
-            Some(area) => fit_client_area(rect, area, border_offset),
-            None => rect,
         }
     } else {
         rect
     };
     Ok(placement)
-}
-
-/// The monitor's work area in the workspace coordinates that `WINDOWPLACEMENT` uses.
-fn workspace_area(monitor: HMONITOR) -> Option<RECT> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` outlives the call and its `cbSize` is set.
-    unsafe { GetMonitorInfoW(monitor, &mut info) }
-        .ok()
-        .log_err()?;
-    let (origin, work) = (info.rcMonitor, info.rcWork);
-    Some(RECT {
-        left: origin.left,
-        top: origin.top,
-        right: origin.left + work.right - work.left,
-        bottom: origin.top + work.bottom - work.top,
-    })
-}
-
-/// Moves a window, and shrinks it if needed, until everything but its side and bottom
-/// borders is inside `area`.
-fn fit_client_area(rect: RECT, area: RECT, border_offset: &WindowBorderOffset) -> RECT {
-    let left_border = border_offset.left_offset.get();
-    let right_border = border_offset.width_offset.get() - left_border;
-    let bottom_border = border_offset.height_offset.get() - border_offset.top_offset.get();
-    let area = RECT {
-        left: area.left - left_border,
-        top: area.top,
-        right: area.right + right_border,
-        bottom: area.bottom + bottom_border,
-    };
-    let width = (rect.right - rect.left).min(area.right - area.left);
-    let height = (rect.bottom - rect.top).min(area.bottom - area.top);
-    let left = rect.left.clamp(area.left, area.right - width);
-    let top = rect.top.clamp(area.top, area.bottom - height);
-    RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    }
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
@@ -1960,7 +1911,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClickState, WindowBorderOffset, fit_client_area, initial_window_rect};
+    use super::{ClickState, WindowBorderOffset, initial_window_rect};
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;
     use windows::{
@@ -2007,32 +1958,6 @@ mod tests {
                 ),
                 "{style:?}"
             );
-        }
-    }
-
-    #[test]
-    fn a_window_that_windows_places_fits_in_the_work_area() {
-        let offset = WindowBorderOffset::default();
-        offset.left_offset.set(8);
-        offset.width_offset.set(16);
-        offset.height_offset.set(8);
-        let area = rect(0, 0, 1280, 752);
-        for (placed, fitted) in [
-            (rect(112, 105, 1408, 865), rect(-8, 0, 1288, 760)),
-            (rect(400, 300, 1016, 708), rect(400, 300, 1016, 708)),
-            (rect(900, 300, 1516, 708), rect(672, 300, 1288, 708)),
-            (rect(20, 20, 2020, 1520), rect(-8, 0, 1288, 760)),
-        ] {
-            assert_eq!(fit_client_area(placed, area, &offset), fitted);
-        }
-    }
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT {
-            left,
-            top,
-            right,
-            bottom,
         }
     }
 
