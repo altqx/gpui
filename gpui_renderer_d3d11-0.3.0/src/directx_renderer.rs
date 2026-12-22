@@ -206,16 +206,21 @@ impl D3D11Renderer {
             log::info!("Direct Composition is disabled.");
         }
 
+        let t0 = std::time::Instant::now();
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
+        let t1 = std::time::Instant::now();
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
+        let t2 = std::time::Instant::now();
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        let t3 = std::time::Instant::now();
+        println!("GPU devices+atlas+resources {:?}, globals {:?}, pipelines {:?}", t1 - t0, t2 - t1, t3 - t2);
 
         let direct_composition = if disable_direct_composition {
             None
