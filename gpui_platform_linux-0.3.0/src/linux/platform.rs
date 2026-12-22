@@ -1567,6 +1567,22 @@ pub(super) fn keystroke_from_xkb(
         Keysym::End => "end".to_owned(),
         Keysym::Insert => "insert".to_owned(),
 
+        Keysym::KP_0 => "numpad0".to_owned(),
+        Keysym::KP_1 => "numpad1".to_owned(),
+        Keysym::KP_2 => "numpad2".to_owned(),
+        Keysym::KP_3 => "numpad3".to_owned(),
+        Keysym::KP_4 => "numpad4".to_owned(),
+        Keysym::KP_5 => "numpad5".to_owned(),
+        Keysym::KP_6 => "numpad6".to_owned(),
+        Keysym::KP_7 => "numpad7".to_owned(),
+        Keysym::KP_8 => "numpad8".to_owned(),
+        Keysym::KP_9 => "numpad9".to_owned(),
+        Keysym::KP_Add => "numpad+".to_owned(),
+        Keysym::KP_Subtract => "numpad-".to_owned(),
+        Keysym::KP_Multiply => "numpad*".to_owned(),
+        Keysym::KP_Divide => "numpad/".to_owned(),
+        Keysym::KP_Decimal | Keysym::KP_Separator => "numpad.".to_owned(),
+
         _ => {
             let name = xkb::keysym_get_name(key_sym).to_lowercase();
             if key_sym.is_keypad_key() {

@@ -3029,6 +3029,37 @@ mod tests {
     }
 
     #[test]
+    fn numpad_keys_have_their_own_names_only_while_they_type() {
+        let none = xproto::KeyButMask::default();
+        let num_lock = xproto::KeyButMask::MOD2;
+        let control = xproto::KeyButMask::CONTROL;
+        let shift = xproto::KeyButMask::SHIFT;
+        for (layout, key_name, held, key, key_char) in [
+            ("us", "KP7", num_lock, "numpad7", Some("7")),
+            ("us", "KP0", num_lock | control, "numpad0", Some("0")),
+            ("us", "KPAD", num_lock | control, "numpad+", Some("+")),
+            ("us", "KPAD", shift, "numpad+", Some("+")),
+            ("us", "KPSU", num_lock, "numpad-", Some("-")),
+            ("us", "KPDL", num_lock, "numpad.", Some(".")),
+            ("de", "KPDL", num_lock, "numpad.", Some(",")),
+            ("us", "KP7", none, "home", None),
+            ("us", "KP0", none, "insert", None),
+            ("us", "KPDL", none, "delete", None),
+            ("us", "KPEN", num_lock, "enter", None),
+        ] {
+            let keymap = test_keymap(layout);
+            let keycode = keymap.key_by_name(key_name).expect("a number pad key");
+            let state = xkb_state_for_key_event(&xkbc::State::new(&keymap), held);
+            let keystroke = keystroke_from_xkb(&state, modifiers_from_state(held), keycode);
+            let case = format!("{layout} {key_name} {held:?}");
+            assert_eq!(keystroke.key, key, "{case}");
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{case}");
+            let held_shift = held.contains(shift);
+            assert_eq!(keystroke.modifiers.shift, held_shift, "{case}");
+        }
+    }
+
+    #[test]
     fn key_event_state_ignores_pointer_button_bits() {
         let keymap = test_keymap("us");
         let server_state = xkbc::State::new(&keymap);

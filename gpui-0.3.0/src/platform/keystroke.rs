@@ -180,7 +180,8 @@ impl Keystroke {
 
             if let Some(next) = components.peek() {
                 if next.is_empty() && source.ends_with('-') {
-                    key = Some(String::from("-"));
+                    let is_numpad = component.eq_ignore_ascii_case("numpad");
+                    key = Some(String::from(if is_numpad { "numpad-" } else { "-" }));
                     break;
                 } else if next.len() > 1 && next.starts_with('>') {
                     key = Some(key_str);
@@ -277,6 +278,7 @@ impl Keystroke {
                 "tab" => Some("\t".into()),
                 "enter" => Some("\n".into()),
                 key if !is_printable_key(key) || key.is_empty() => None,
+                key if key.starts_with("numpad") => Some(key["numpad".len()..].into()),
                 key => {
                     if self.modifiers.shift {
                         Some(key.to_uppercase())
@@ -810,4 +812,26 @@ fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
     }
     result.push_str(&key);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Keystroke;
+
+    #[test]
+    fn numpad_keys_parse_and_type_their_character() {
+        for (source, key, control, typed) in [
+            ("numpad-", "numpad-", false, Some("-")),
+            ("ctrl-numpad-", "numpad-", true, None),
+            ("ctrl-numpad+", "numpad+", true, None),
+            ("numpad5", "numpad5", false, Some("5")),
+            ("ctrl--", "-", true, None),
+            ("-", "-", false, Some("-")),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap().with_simulated_ime();
+            assert_eq!(keystroke.key, key, "{source}");
+            assert_eq!(keystroke.modifiers.control, control, "{source}");
+            assert_eq!(keystroke.key_char.as_deref(), typed, "{source}");
+        }
+    }
 }
