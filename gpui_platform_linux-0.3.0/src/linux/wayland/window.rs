@@ -1852,9 +1852,7 @@ impl WaylandWindowStatePtr {
     }
 }
 
-pub(super) fn extract_states<'a, S: TryFrom<u32> + 'a>(
-    states: &'a [u8],
-) -> impl Iterator<Item = S> + 'a
+fn extract_states<'a, S: TryFrom<u32> + 'a>(states: &'a [u8]) -> impl Iterator<Item = S> + 'a
 where
     <S as TryFrom<u32>>::Error: 'a,
 {
