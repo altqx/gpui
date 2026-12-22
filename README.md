@@ -8,6 +8,7 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 - Video frames can be written straight into upload memory: `Window::video_uploads` lends up to four `VideoUpload` buffers, a decoder fills one on its own thread, and `VideoFrameData::upload` draws it without another copy. Vulkan and Direct3D 11; `None` elsewhere. `VideoFrameData` has a new field, so code that builds one needs `upload: None`.
 - X11 and Windows windows draw as soon as something changes instead of on the next timer tick; frames that follow each other still keep the display's pace. Only macOS repeats the last frame for a second after fast input.
+- Tables work with Orca's table keys: `accesskit_unix` 0.22.1 and `accesskit_atspi_common` 0.19.1 are now part of this fork and give an element with a row and column count the AT-SPI Table interface, and its cells TableCell. Patch both crates to this fork too.
 
 ### v0.3.0-hikari.14
 

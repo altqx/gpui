@@ -10,6 +10,7 @@ mod cache;
 mod component;
 mod hyperlink;
 mod selection;
+mod table;
 mod text;
 mod value;
 
@@ -37,5 +38,6 @@ pub(crate) use cache::*;
 pub(crate) use component::*;
 pub(crate) use hyperlink::*;
 pub(crate) use selection::*;
+pub(crate) use table::*;
 pub(crate) use text::*;
 pub(crate) use value::*;

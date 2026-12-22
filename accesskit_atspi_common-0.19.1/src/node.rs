@@ -28,6 +28,7 @@ use crate::{
     adapter::Adapter,
     context::{AppContext, Context},
     filters::filter,
+    table::{is_table, is_table_cell},
     text_attributes::ATTRIBUTE_GETTERS,
     util::*,
 };
@@ -468,6 +469,12 @@ impl NodeWrapper<'_> {
         if self.supports_selection() {
             interfaces.insert(Interface::Selection);
         }
+        if is_table(self.0) {
+            interfaces.insert(Interface::Table);
+        }
+        if is_table_cell(self.0) {
+            interfaces.insert(Interface::TableCell);
+        }
         if self.supports_text() {
             interfaces.insert(Interface::Text);
         }
@@ -731,7 +738,7 @@ impl PlatformNode {
         })
     }
 
-    fn resolve<F, T>(&self, f: F) -> Result<T>
+    pub(crate) fn resolve<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(Node<'a>) -> Result<T>,
     {
