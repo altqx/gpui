@@ -1978,9 +1978,11 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
-        if !state.maximized && !state.fullscreen {
-            state.window_bounds.size = size;
+        // A maximized or full-screen surface must keep the size the compositor configured.
+        if state.maximized || state.fullscreen {
+            return;
         }
+        state.window_bounds.size = size;
 
         if !state.is_resizable
             && let Some(toplevel) = state.surface_state.toplevel()
@@ -1996,7 +1998,15 @@ impl PlatformWindow for WaylandWindow {
         state
             .globals
             .executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                let is_current = {
+                    let state = state_ptr.state.borrow();
+                    !state.maximized && !state.fullscreen && state.window_bounds.size == size
+                };
+                if is_current {
+                    state_ptr.resize(size);
+                }
+            })
             .detach();
     }
 
