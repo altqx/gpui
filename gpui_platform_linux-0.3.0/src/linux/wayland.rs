@@ -16,8 +16,8 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 
 use gpui::CursorStyle;
 
-pub(super) fn to_shape(style: CursorStyle) -> Shape {
-    match style {
+pub(super) fn to_shape(style: CursorStyle) -> Option<Shape> {
+    let shape = match style {
         CursorStyle::Arrow => Shape::Default,
         CursorStyle::IBeam => Shape::Text,
         CursorStyle::Crosshair => Shape::Crosshair,
@@ -39,5 +39,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
-    }
+        CursorStyle::None => return None,
+    };
+    Some(shape)
 }
