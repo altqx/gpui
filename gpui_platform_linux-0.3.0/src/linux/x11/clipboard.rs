@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::hash_map::Entry,
     sync::{
@@ -47,7 +46,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
 
@@ -720,7 +719,8 @@ impl Inner {
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
                 success = match data_list.iter().find(|d| d.format == event.target) {
-                    Some(data) => {
+                    // A larger answer needs the INCR protocol, which isn't implemented here.
+                    Some(data) if data.bytes.len() < self.server.conn.maximum_request_bytes() => {
                         self.server
                             .conn
                             .change_property8(
@@ -733,6 +733,10 @@ impl Inner {
                             .map_err(into_unknown)?;
                         self.server.conn.flush().map_err(into_unknown)?;
                         true
+                    }
+                    Some(data) => {
+                        log::error!("{} bytes are too many for the clipboard", data.bytes.len());
+                        false
                     }
                     None => false,
                 };
@@ -982,16 +986,30 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set_item(
         &self,
-        message: Cow<'_, str>,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
+        let mut data = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(ClipboardData {
+                    bytes: image.bytes.clone(),
+                    format: self.image_format_atom(image.format),
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let text = item.text();
+        if text.is_some() || data.is_empty() {
+            data.push(ClipboardData {
+                bytes: text.unwrap_or_default().into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
         self.inner.write(data, selection, wait)
     }
 
@@ -1007,21 +1025,6 @@ impl Clipboard {
             ImageFormat::Ico => self.inner.atoms.ICO__MIME,
             ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
         }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
-        }];
-        self.inner.write(data, selection, wait)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {

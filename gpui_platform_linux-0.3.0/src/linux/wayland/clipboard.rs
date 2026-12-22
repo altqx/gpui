@@ -21,6 +21,33 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
+/// The mime types that `item` can be pasted as, best first.
+pub(crate) fn offered_mime_types(item: &ClipboardItem) -> Vec<&'static str> {
+    let mut mime_types = images(item)
+        .map(|image| image.format.mime_type())
+        .collect::<Vec<_>>();
+    if item.text().is_some() || mime_types.is_empty() {
+        mime_types.extend(TEXT_MIME_TYPES);
+    }
+    mime_types
+}
+
+fn bytes_as(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
+    if TEXT_MIME_TYPES.contains(&mime_type) {
+        return item.text().map(String::into_bytes);
+    }
+    images(item)
+        .find(|image| image.format.mime_type() == mime_type)
+        .map(|image| image.bytes.clone())
+}
+
+fn images(item: &ClipboardItem) -> impl Iterator<Item = &Image> {
+    item.entries().iter().filter_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(image),
+        _ => None,
+    })
+}
+
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
@@ -174,19 +201,23 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(bytes) = self
+            .contents
+            .as_ref()
+            .and_then(|contents| bytes_as(contents, &mime_type))
+        {
+            self.send_bytes(fd, bytes);
         }
     }
 
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
+    pub fn send_primary(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(bytes) = self
             .primary_contents
             .as_ref()
-            .and_then(|contents| contents.text())
+            .and_then(|contents| bytes_as(contents, &mime_type))
         {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -227,6 +258,19 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // Writing to a full pipe must not stop the event loop until the other program reads.
+        // SAFETY: `fd` is open, and these calls only change its status flags.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags == -1
+                || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
+            {
+                log::error!(
+                    "can't make the clipboard pipe non-blocking: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -253,5 +297,36 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_offered_as_itself_and_text_as_before() {
+        let png = Image {
+            format: ImageFormat::Png,
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            id: 1,
+        };
+        let picture = ClipboardItem::new_image(&png);
+        assert_eq!(offered_mime_types(&picture), ["image/png"]);
+        assert_eq!(bytes_as(&picture, "image/png"), Some(png.bytes.clone()));
+        assert_eq!(bytes_as(&picture, "text/plain"), None);
+
+        let text = ClipboardItem::new_string("dòng".into());
+        assert_eq!(offered_mime_types(&text), TEXT_MIME_TYPES);
+        for mime_type in TEXT_MIME_TYPES {
+            assert_eq!(bytes_as(&text, mime_type), Some("dòng".into()));
+        }
+
+        let both = ClipboardItem {
+            entries: [text.entries, picture.entries].concat(),
+        };
+        assert_eq!(offered_mime_types(&both).len(), 1 + TEXT_MIME_TYPES.len());
+        assert_eq!(bytes_as(&both, "image/png"), Some(png.bytes));
+        assert_eq!(bytes_as(&both, "UTF8_STRING"), Some("dòng".into()));
     }
 }
