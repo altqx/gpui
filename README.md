@@ -7,4 +7,6 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 ### v0.3.0-hikari.14
 
 - New `CursorStyle::None`: no pointer over an element, and `CursorStyle::AllScroll`: move in any direction. Both on X11, Wayland and Windows.
+- Tables work with Narrator's table keys: `accesskit_windows` 0.34.0 is now part of this fork and gives an element with a row and column count the UI Automation Grid and Table patterns, and its cells GridItem and TableItem. Patch `accesskit_windows` to this fork too.
+- Linux windows open faster: windows on one GPU share their pipelines, and OpenGL only starts when Vulkan alone can't decide the GPU.
 - **Building for macOS or the web needs two more match arms.** `gpui_platform_macos` 0.3.0 (`native_cursor` in `src/window.rs`) and `gpui_platform_web` 0.3.0 (`set_cursor_style` in `src/platform.rs`) list every `CursorStyle`, and this fork doesn't carry them yet, so the published crates don't compile against it. Needed for HikariSub's macOS packages: https://github.com/altqx/hikari/issues/1655.
