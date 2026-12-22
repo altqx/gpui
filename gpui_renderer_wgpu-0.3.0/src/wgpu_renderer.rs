@@ -3684,6 +3684,46 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_two_colour_gradient_blends_in_the_requested_color_space() -> anyhow::Result<()> {
+        let gradient = |from: Hsla, to: Hsla, space| {
+            linear_gradient(
+                90.0,
+                linear_color_stop(from, 0.0),
+                linear_color_stop(to, 1.0),
+            )
+            .color_space(space)
+        };
+        let yellow = gpui::rgb(0xffff00).into();
+        for (from, to, space, middle) in [
+            (gpui::red(), yellow, ColorSpace::Srgb, [255, 128, 0, 255]),
+            (gpui::red(), yellow, ColorSpace::Oklab, [255, 160, 0, 255]),
+            (
+                gpui::black(),
+                gpui::white(),
+                ColorSpace::Srgb,
+                [128, 128, 128, 255],
+            ),
+            (
+                gpui::black(),
+                gpui::white(),
+                ColorSpace::Oklab,
+                [99, 99, 99, 255],
+            ),
+        ] {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut scene = Scene::default();
+            let mut quad = solid_quad(0.0, 0.0, 65.0, 8.0, from);
+            quad.background = gradient(from, to, space);
+            scene.insert_primitive(quad);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(65, 8))?;
+            assert_pixel(&image, 32, 4, middle);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_window_captures_its_last_frame_as_its_own_pixels() -> anyhow::Result<()> {
         use gpui::AppContext as _;
 
