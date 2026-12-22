@@ -116,6 +116,19 @@ pub(crate) struct LinuxCommon {
 }
 
 impl LinuxCommon {
+    /// Nothing the app can reach may be borrowed, since GPUI reads the displays while handling it.
+    pub(crate) fn report_displays_changed(common: &RefCell<Self>) {
+        let callback = common.borrow_mut().callbacks.displays_changed.take();
+        if let Some(mut callback) = callback {
+            callback();
+            common
+                .borrow_mut()
+                .callbacks
+                .displays_changed
+                .get_or_insert(callback);
+        }
+    }
+
     pub fn new(
         signal: LoopSignal,
     ) -> (
@@ -460,15 +473,7 @@ impl LinuxPlatform {
                 common.callbacks.keyboard_layout_change = Some(callback);
             }
         }
-        let callback = self.common.borrow_mut().callbacks.displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.common
-                .borrow_mut()
-                .callbacks
-                .displays_changed
-                .get_or_insert(callback);
-        }
+        LinuxCommon::report_displays_changed(&self.common);
     }
 
     /// Applies a pending switch.

@@ -600,15 +600,7 @@ impl WaylandClientStatePtr {
     /// handling it.
     fn report_displays_changed(&self) {
         let common = self.get_client().borrow().common.clone();
-        let callback = common.borrow_mut().callbacks.displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            common
-                .borrow_mut()
-                .callbacks
-                .displays_changed
-                .get_or_insert(callback);
-        }
+        LinuxCommon::report_displays_changed(&common);
     }
 
     /// Returns the client, or `None` if it was dropped, for example by a switch to headless mode.

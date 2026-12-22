@@ -432,6 +432,12 @@ impl X11Connection {
             gtk_frame_extents_supported
         );
 
+        select_display_events(
+            &xcb_connection,
+            xcb_connection.setup().roots[x_root_index].root,
+        )
+        .log_err();
+
         let xkb = get_reply(
             || "Failed to initialize XKB extension",
             xcb_connection
@@ -663,7 +669,9 @@ impl X11Client {
         &self,
         xcb_connection: &XCBConnection,
     ) -> Result<(), EventHandlerError> {
+        let root = xcb_connection.setup().roots[self.0.borrow().x_root_index].root;
         loop {
+            let mut displays_changed = false;
             let mut events = Vec::new();
             let mut windows_to_refresh = FxHashSet::default();
 
@@ -677,6 +685,12 @@ impl X11Client {
                 match xcb_connection.poll_for_event() {
                     Ok(Some(event)) => {
                         match event {
+                            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                                displays_changed = true;
+                            }
+                            Event::ConfigureNotify(event) if event.window == root => {
+                                displays_changed = true;
+                            }
                             Event::Expose(expose_event) => {
                                 windows_to_refresh.insert(expose_event.window);
                             }
@@ -750,7 +764,7 @@ impl X11Client {
                 events.push(keymap_change_event);
             }
 
-            if events.is_empty() && windows_to_refresh.is_empty() {
+            if events.is_empty() && windows_to_refresh.is_empty() && !displays_changed {
                 break;
             }
 
@@ -819,6 +833,11 @@ impl X11Client {
                         signal_source: FrameRequestSource::NativeCallback,
                     });
                 }
+            }
+
+            if displays_changed {
+                let common = self.0.borrow().common.clone();
+                LinuxCommon::report_displays_changed(&common);
             }
         }
         Ok(())
@@ -2311,6 +2330,25 @@ fn detect_compositor_gpu(
     let metadata = std::fs::metadata(&path).ok()?;
 
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
+}
+
+/// `xrandr --setmonitor` and `--delmonitor` only reconfigure the root window, and turning an output
+/// off within the same screen size only sends RandR events.
+fn select_display_events(xcb: &XCBConnection, root: xproto::Window) -> anyhow::Result<()> {
+    xcb.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+    )?
+    .check()?;
+    xcb.randr_query_version(1, 6)?.reply()?;
+    xcb.randr_select_input(
+        root,
+        randr::NotifyMask::SCREEN_CHANGE
+            | randr::NotifyMask::CRTC_CHANGE
+            | randr::NotifyMask::OUTPUT_CHANGE,
+    )?
+    .check()?;
+    Ok(())
 }
 
 fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
