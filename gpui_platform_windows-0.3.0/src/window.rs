@@ -1485,6 +1485,9 @@ type Color = (u8, u8, u8, u8);
 pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
+    /// The parts of the offsets left of and above the client area.
+    left_offset: Cell<i32>,
+    top_offset: Cell<i32>,
 }
 
 impl WindowBorderOffset {
@@ -1499,6 +1502,11 @@ impl WindowBorderOffset {
             GetClientRect(hwnd, &mut rect)?;
             rect
         };
+        let mut client_origin = POINT::default();
+        // SAFETY: `client_origin` outlives the call.
+        unsafe { ClientToScreen(hwnd, &mut client_origin) }.ok()?;
+        self.left_offset.set(client_origin.x - window_rect.left);
+        self.top_offset.set(client_origin.y - window_rect.top);
         self.width_offset
             .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
         self.height_offset
@@ -1640,8 +1648,8 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
+    let left_offset = border_offset.left_offset.get();
+    let top_offset = border_offset.top_offset.get();
     let right_offset = border_offset.width_offset.get() - left_offset;
     let bottom_offset = border_offset.height_offset.get() - top_offset;
     rect.left -= left_offset;
@@ -1656,8 +1664,8 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
+    let left_offset = border_offset.left_offset.get();
+    let top_offset = border_offset.top_offset.get();
     let right_offset = border_offset.width_offset.get() - left_offset;
     let bottom_offset = border_offset.height_offset.get() - top_offset;
     let left = rect.left + left_offset;
@@ -1684,7 +1692,8 @@ fn retrieve_window_placement(
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
     // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
+    let fits_display = display.check_given_bounds(initial_bounds);
+    let bounds = if fits_display {
         initial_bounds
     } else {
         display.default_bounds()
@@ -1697,7 +1706,13 @@ fn retrieve_window_placement(
     // and would otherwise throw off the physical position (e.g. leaving the window
     // partially off-screen when moved to a monitor with a different scale factor).
     let bounds = bounds.to_device_pixels(display.scale_factor());
-    let rect = calculate_window_rect(bounds, border_offset);
+    let mut rect = calculate_window_rect(bounds, border_offset);
+    if !fits_display {
+        // The default bounds start at the display's top edge, where the title bar goes.
+        let title_bar = border_offset.top_offset.get();
+        rect.top += title_bar;
+        rect.bottom += title_bar;
+    }
     placement.rcNormalPosition = if keep_default_origin {
         let RECT { left, top, .. } = placement.rcNormalPosition;
         RECT {
