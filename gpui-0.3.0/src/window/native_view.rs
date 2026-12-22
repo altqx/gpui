@@ -483,6 +483,7 @@ mod tests {
             keystroke: Keystroke::parse(keystroke).unwrap(),
             is_held: false,
             prefer_character_input: false,
+            numpad: false,
         };
         let actions = |cx: &mut TestAppContext| {
             window

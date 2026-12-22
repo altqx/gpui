@@ -3264,6 +3264,7 @@ impl Window {
     pub(crate) fn dispatch_keystroke_observers(
         &mut self,
         keystroke: &Keystroke,
+        numpad: bool,
         input_preference: InputPreference,
         action: Option<&dyn Action>,
         context_stack: Vec<KeyContext>,
@@ -3273,6 +3274,7 @@ impl Window {
             (callback)(
                 &KeystrokeEvent {
                     keystroke: keystroke.clone(),
+                    numpad,
                     input_preference,
                     action: action.map(|action| action.boxed_clone()),
                     context_stack: context_stack.clone(),
@@ -3286,6 +3288,7 @@ impl Window {
     pub(crate) fn dispatch_keystroke_interceptors(
         &mut self,
         keystroke: &Keystroke,
+        numpad: bool,
         input_preference: InputPreference,
         context_stack: Vec<KeyContext>,
         cx: &mut App,
@@ -3294,6 +3297,7 @@ impl Window {
             (callback)(
                 &KeystrokeEvent {
                     keystroke: keystroke.clone(),
+                    numpad,
                     input_preference,
                     action: None,
                     context_stack: context_stack.clone(),
@@ -6677,6 +6681,7 @@ impl Window {
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
+                numpad: false,
             }),
             cx,
         );
@@ -7217,10 +7222,12 @@ impl Window {
         };
 
         let input_preference = self.input_preference(event, cx);
+        let numpad = is_numpad_event(event);
 
         cx.propagate_event = true;
         self.dispatch_keystroke_interceptors(
             &keystroke,
+            numpad,
             input_preference,
             self.context_stack(),
             cx,
@@ -7301,6 +7308,7 @@ impl Window {
                 if !cx.propagate_event {
                     self.dispatch_keystroke_observers(
                         &keystroke,
+                        numpad,
                         input_preference,
                         Some(binding.action.as_ref()),
                         match_result.context_stack,
@@ -7391,7 +7399,14 @@ impl Window {
         }
 
         if let Some(keystroke) = recognized_keystroke {
-            self.dispatch_keystroke_observers(keystroke, input_preference, None, context_stack, cx);
+            self.dispatch_keystroke_observers(
+                keystroke,
+                is_numpad_event(event),
+                input_preference,
+                None,
+                context_stack,
+                cx,
+            );
         }
     }
 
@@ -7587,6 +7602,7 @@ impl Window {
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
                 prefer_character_input: true,
+                numpad: false,
             };
 
             cx.propagate_event = true;
@@ -7595,6 +7611,7 @@ impl Window {
                 if !cx.propagate_event {
                     self.dispatch_keystroke_observers(
                         &replay.keystroke,
+                        false,
                         InputPreference::KeyBindings,
                         Some(binding.action.as_ref()),
                         Vec::default(),
@@ -9019,6 +9036,12 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
+}
+
+fn is_numpad_event(event: &dyn Any) -> bool {
+    event
+        .downcast_ref::<KeyDownEvent>()
+        .is_some_and(|event| event.numpad)
 }
 
 #[cfg(test)]
@@ -10681,6 +10704,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    numpad: false,
                 }),
                 cx,
             );

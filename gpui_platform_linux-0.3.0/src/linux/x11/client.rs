@@ -1178,6 +1178,9 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
+                let numpad = key_event_state
+                    .key_get_one_sym(event.detail.into())
+                    .is_keypad_key();
                 let keystroke = {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
@@ -1231,6 +1234,7 @@ impl X11Client {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    numpad,
                 }));
             }
             Event::KeyRelease(event) => {

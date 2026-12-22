@@ -5713,6 +5713,7 @@ mod tests {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    numpad: false,
                 }
                 .to_platform_input(),
                 cx,

@@ -437,6 +437,7 @@ impl WindowsWindowInner {
                     keystroke,
                     is_held: lparam.0 & (0x1 << 30) > 0,
                     prefer_character_input,
+                    numpad: is_numpad_key(VIRTUAL_KEY(wparam.loword()), lparam),
                 })
             },
         ) else {
@@ -1654,6 +1655,21 @@ fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
         }
         .to_string(),
     )
+}
+
+/// The number pad has its own codes for the keys that type. It shares the others with the main
+/// keys, where the extended-key bit is set for Enter on it and for navigation keys off it.
+fn is_numpad_key(vkey: VIRTUAL_KEY, lparam: LPARAM) -> bool {
+    let is_extended = lparam.hiword() as u32 & KF_EXTENDED != 0;
+    match vkey {
+        VK_NUMPAD0 | VK_NUMPAD1 | VK_NUMPAD2 | VK_NUMPAD3 | VK_NUMPAD4 | VK_NUMPAD5
+        | VK_NUMPAD6 | VK_NUMPAD7 | VK_NUMPAD8 | VK_NUMPAD9 | VK_ADD | VK_SUBTRACT
+        | VK_MULTIPLY | VK_DIVIDE | VK_DECIMAL | VK_SEPARATOR | VK_CLEAR => true,
+        VK_RETURN => is_extended,
+        VK_INSERT | VK_DELETE | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_LEFT | VK_RIGHT
+        | VK_UP | VK_DOWN => !is_extended,
+        _ => false,
+    }
 }
 
 fn parse_normal_key(

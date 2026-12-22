@@ -32,6 +32,10 @@ pub struct KeyDownEvent {
     /// Whether to prefer character input over keybindings for this keystroke.
     /// In some cases, like AltGr on Windows, modifiers are significant for character input.
     pub prefer_character_input: bool,
+
+    /// Whether the key is on the number pad, on platforms that report it. This tells number pad
+    /// Enter and navigation keys from the main ones, which have the same key names.
+    pub numpad: bool,
 }
 
 impl Sealed for KeyDownEvent {}
