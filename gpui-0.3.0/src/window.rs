@@ -14,18 +14,19 @@ use crate::{
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions,
+    WindowParams, WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size,
+    transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -7124,6 +7125,23 @@ impl Window {
         });
     }
 
+    /// The platform may take the mouse away in the middle of a press, as Windows does when the
+    /// desktop is shown, and then never report the release.
+    fn end_press_without_release(&mut self, event: &dyn Any, cx: &mut App) {
+        let nothing_held = event
+            .downcast_ref::<MouseMoveEvent>()
+            .is_some_and(|event| event.pressed_button.is_none());
+        let pressed_again = event
+            .downcast_ref::<MouseDownEvent>()
+            .is_some_and(|event| event.button == MouseButton::Left);
+        if nothing_held {
+            self.captured_hitbox = None;
+        }
+        if nothing_held || pressed_again {
+            cx.stop_active_drag(self);
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
@@ -7134,6 +7152,8 @@ impl Window {
             // When inspector is picking, all other mouse handling is skipped.
             return;
         }
+
+        self.end_press_without_release(event, cx);
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
@@ -9117,13 +9137,13 @@ mod tests {
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
         FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, hsla, point,
-        prelude::FluentBuilder as _, px, size,
+        KeyDownEvent, Keystroke, LongPressEvent, Modifiers, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput,
+        Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions,
+        ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled, TestAppContext,
+        ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle,
+        VisualTestContext, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
+        canvas, div, hsla, point, prelude::FluentBuilder as _, px, size,
     };
 
     #[test]
@@ -10799,6 +10819,54 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(target.read_with(cx, |target, _| target.pinches), 1);
+    }
+
+    #[derive(Default)]
+    struct PressTarget {
+        dropped: usize,
+        clicked: usize,
+    }
+
+    impl Render for PressTarget {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("press-target")
+                .size_full()
+                .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                .on_drop(cx.listener(|this, _: &(), _, _| this.dropped += 1))
+                .on_click(cx.listener(|this, _, _, _| this.clicked += 1))
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_ends_when_its_release_was_never_reported(cx: &mut TestAppContext) {
+        let (target, cx) = cx.add_window_view(|_, _| PressTarget::default());
+        let left = MouseButton::Left;
+        let none = Modifiers::default();
+        let (start, away) = (point(px(20.), px(20.)), point(px(80.), px(20.)));
+        let dragging = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.has_active_drag());
+
+        cx.simulate_mouse_down(start, left, none);
+        cx.simulate_mouse_move(away, left, none);
+        assert!(dragging(cx));
+        cx.simulate_mouse_move(start, None, none);
+        assert!(!dragging(cx));
+        cx.simulate_mouse_up(start, left, none);
+
+        cx.simulate_mouse_down(start, left, none);
+        cx.simulate_mouse_move(away, left, none);
+        cx.simulate_mouse_down(away, left, none);
+        assert!(!dragging(cx));
+
+        cx.simulate_mouse_move(start, None, none);
+        assert!(!dragging(cx));
+        cx.simulate_mouse_up(start, left, none);
+
+        let seen = target.read_with(cx, |target, _| (target.dropped, target.clicked));
+        assert_eq!(seen, (0, 0));
+
+        cx.simulate_click(start, none);
+        assert_eq!(target.read_with(cx, |target, _| target.clicked), 1);
     }
 
     impl Render for FileDragView {

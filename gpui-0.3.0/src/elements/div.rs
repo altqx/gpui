@@ -3098,6 +3098,16 @@ impl Interactivity {
                         }
 
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                        let released_unseen = event.pressed_button.is_none()
+                            && pending_mouse_down
+                                .as_ref()
+                                .is_some_and(|press| press.button == MouseButton::Left);
+                        if released_unseen {
+                            pending_mouse_down.take();
+                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            window.refresh();
+                            return;
+                        }
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD

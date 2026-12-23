@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.19
+
+- A press whose release the platform never reports now ends when the mouse next moves with no button held, or with the next left press: nothing is dropped or clicked. On Windows, showing the desktop (Win+D) in the middle of a drag left that drag running, and the next click finished it.
+
 ### v0.3.0-hikari.18
 
 - New on `ShapedLine`, for text fields with Arabic or Hebrew: `caret_x_for_index`, `closest_caret_index_for_x`, `x_spans_for_range` and `has_right_to_left`. They give the caret, the character under a click and the boxes of a selection where the text is drawn. `x_for_index` and `closest_index_for_x` count from the left edge and stay as they were; a line without right-to-left text gets the same values from both.
