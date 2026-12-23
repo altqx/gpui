@@ -1108,6 +1108,9 @@ impl WindowsWindowInner {
             self.state.callbacks.input.set(Some(func));
 
             if handled {
+                if button == MouseButton::Left {
+                    unsafe { SetCapture(handle) };
+                }
                 return Some(0);
             }
         } else {

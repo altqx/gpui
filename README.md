@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.17
+
+- On Windows a press on an element in the title bar holds the mouse until the button is let go, as a press elsewhere in the window does. A tab dragged out of the title bar and let go outside the window was never told about it.
+
 ### v0.3.0-hikari.16
 
 - New `Window::redraw_before_present`: an element that measured a size its layout depends on has the frame drawn again before it is shown, so the window doesn't pass through half-finished layouts. At most two redraws for one frame.
