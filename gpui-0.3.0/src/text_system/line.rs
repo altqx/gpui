@@ -1,10 +1,11 @@
+use super::{BidiRow, bidi_wrap};
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
     SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
     WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::{ops::Range, sync::Arc};
 
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
@@ -86,6 +87,45 @@ impl ShapedLine {
     /// incrementally advancing a "pen" when painting multiple fragments on the same row.
     pub fn width(&self) -> Pixels {
         self.layout.width
+    }
+
+    /// Whether any of the line's characters read from right to left.
+    pub fn has_right_to_left(&self) -> bool {
+        !self.text.is_ascii() && bidi_wrap::has_right_to_left(&self.text)
+    }
+
+    fn bidi_row(&self) -> Option<BidiRow> {
+        (self.text.len() == self.layout.len && self.has_right_to_left())
+            .then(|| bidi_wrap::single_row(&self.text, &self.layout).with_whole_clusters())
+    }
+
+    /// The x of the caret before the character at `index`: that character's left edge, or its
+    /// right edge in right-to-left text. Without such text it is [`LineLayout::x_for_index`].
+    pub fn caret_x_for_index(&self, index: usize) -> Pixels {
+        match self.bidi_row() {
+            Some(row) => row.x_for_index(index),
+            None => self.layout.x_for_index(index),
+        }
+    }
+
+    /// The index whose caret is closest to `x`, in reading order past either end of the line.
+    /// Without right-to-left text it is [`LineLayout::closest_index_for_x`].
+    pub fn closest_caret_index_for_x(&self, x: Pixels) -> usize {
+        match self.bidi_row() {
+            Some(row) => row.index_for_x(x, true).unwrap_or_else(|index| index),
+            None => self.layout.closest_index_for_x(x),
+        }
+    }
+
+    /// Where the characters in `range` are drawn, from left to right. Left-to-right text always
+    /// has one span; a line that mixes directions can have several.
+    pub fn x_spans_for_range(&self, range: Range<usize>) -> SmallVec<[Range<Pixels>; 1]> {
+        match self.bidi_row() {
+            Some(row) => row.x_spans_for_range(range),
+            None => {
+                smallvec![self.layout.x_for_index(range.start)..self.layout.x_for_index(range.end)]
+            }
+        }
     }
 
     /// Override the len, useful if you're rendering text a

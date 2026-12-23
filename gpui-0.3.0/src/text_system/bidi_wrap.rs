@@ -372,6 +372,40 @@ impl BidiRow {
         })
     }
 
+    /// Joins the glyphs drawn for one character, such as a letter and its dots.
+    pub(crate) fn with_whole_clusters(mut self) -> Self {
+        self.clusters.dedup_by(|next, cluster| {
+            let is_same = next.index == cluster.index;
+            if is_same {
+                cluster.x.end = next.x.end;
+            }
+            is_same
+        });
+        self
+    }
+
+    pub(crate) fn x_spans_for_range(&self, range: Range<usize>) -> SmallVec<[Range<Pixels>; 1]> {
+        let mut starts: Vec<usize> = self.clusters.iter().map(|cluster| cluster.index).collect();
+        starts.sort_unstable();
+        let end_of = |start: usize| {
+            let next = starts.partition_point(|other| *other <= start);
+            starts.get(next).copied().unwrap_or(self.range.end)
+        };
+        let mut spans: SmallVec<[Range<Pixels>; 1]> = SmallVec::new();
+        let mut joins_last = false;
+        let drawn = self.clusters.iter().filter(|c| c.x.start < c.x.end);
+        for cluster in drawn {
+            let selected = cluster.index < range.end && end_of(cluster.index) > range.start;
+            match spans.last_mut() {
+                Some(last) if selected && joins_last => last.end = cluster.x.end,
+                _ if selected => spans.push(cluster.x.clone()),
+                _ => {}
+            }
+            joins_last = selected;
+        }
+        spans
+    }
+
     fn cluster_at(&self, index: usize) -> Option<&Cluster> {
         self.clusters
             .iter()

@@ -1887,8 +1887,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn wrapped_bidi_paragraphs_break_and_order_rows_like_qt() -> Result<()> {
+    fn right_to_left_text_system() -> Result<(gpui::WindowTextSystem, gpui::Font)> {
         let platform_text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         platform_text_system.add_fonts(vec![
             Cow::Borrowed(IBM_PLEX),
@@ -1909,6 +1908,12 @@ mod tests {
             ])),
             ..gpui::font("IBM Plex Sans")
         };
+        Ok((text_system, font))
+    }
+
+    #[test]
+    fn wrapped_bidi_paragraphs_break_and_order_rows_like_qt() -> Result<()> {
+        let (text_system, font) = right_to_left_text_system()?;
 
         for case in QT_BIDI_ROWS {
             let runs = [gpui::TextRun {
@@ -1934,6 +1939,101 @@ mod tests {
                 .map(|row| (row.range.clone(), row.words_left_to_right.to_vec()))
                 .collect_vec();
             assert_eq!(actual, expected, "{}", case.name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn carets_clicks_and_spans_of_a_line_follow_right_to_left_text() -> Result<()> {
+        let (text_system, font) = right_to_left_text_system()?;
+        let shape = |text: &str| {
+            let runs = [gpui::TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            text_system.shape_line(text.to_owned().into(), gpui::px(16.), &runs, None)
+        };
+        let text = |characters: &str| f32::from(shape(characters).width);
+        let near = |a: gpui::Pixels, b: f32| (f32::from(a) - b).abs() < 0.1;
+
+        let line = shape("نص عربي");
+        let width = f32::from(line.width);
+        assert!(near(line.caret_x_for_index(0), width));
+        assert!(near(line.caret_x_for_index(line.len()), 0.));
+        assert_eq!(line.closest_caret_index_for_x(line.width + gpui::px(5.)), 0);
+        assert_eq!(line.closest_caret_index_for_x(gpui::px(-5.)), line.len());
+        let first_word = line.x_spans_for_range(0.."نص".len());
+        assert_eq!(first_word.len(), 1);
+        assert!(near(first_word[0].start, width - text("نص")) && near(first_word[0].end, width));
+
+        let (tags, arabic) = ("{\\an8}", "نص عربي");
+        let line = shape(&format!("{tags}{arabic}"));
+        let width = f32::from(line.width);
+        assert!(near(line.caret_x_for_index(0), 0.));
+        assert!(near(line.caret_x_for_index(line.len()), text(tags)));
+        let all = line.x_spans_for_range(0..line.len());
+        assert_eq!(all.len(), 1);
+        assert!(near(all[0].start, 0.) && near(all[0].end, width));
+        let across = line.x_spans_for_range(tags.len() - 1..tags.len() + "نص".len());
+        assert_eq!(across.len(), 2);
+        assert!(near(across[0].end, text(tags)) && near(across[1].end, width));
+
+        let line = shape("نص 2026");
+        let digits = "نص ".len();
+        assert!(near(line.caret_x_for_index(digits + 1), text("2")));
+        let year = line.x_spans_for_range(digits..line.len());
+        assert_eq!(year.len(), 1);
+        assert!(near(year[0].start, 0.) && near(year[0].end, text("2026")));
+
+        let wrapped_row = "نص ";
+        let line = shape(wrapped_row);
+        let (width, space) = (f32::from(line.width), text(" "));
+        assert!(near(line.caret_x_for_index(0), width));
+        assert!(near(line.caret_x_for_index("نص".len()), space));
+        assert!(near(line.caret_x_for_index(line.len()), 0.));
+        let word = line.x_spans_for_range(0.."نص".len());
+        assert_eq!(word.len(), 1);
+        assert!(near(word[0].start, space) && near(word[0].end, width));
+
+        let empty = shape("");
+        assert_eq!(empty.caret_x_for_index(0), gpui::px(0.));
+        assert_eq!(empty.closest_caret_index_for_x(gpui::px(9.)), 0);
+
+        for characters in ["نص عربي", "{\\an8}نص", "نص 2026", "عربي"] {
+            let line = shape(characters);
+            for (index, _) in characters.char_indices() {
+                let x = line.caret_x_for_index(index);
+                let caret = line.caret_x_for_index(line.closest_caret_index_for_x(x));
+                assert!(near(caret, f32::from(x)), "{characters:?} at {index}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_without_right_to_left_text_keeps_its_positions() -> Result<()> {
+        let (text_system, font) = right_to_left_text_system()?;
+        for text in ["", "A", "{\\an8}To office 2026", "日本語 v\u{0304}v"] {
+            let runs = [gpui::TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            let line = text_system.shape_line(text.into(), gpui::px(16.), &runs, None);
+            for index in 0..=text.len() {
+                let x = line.x_for_index(index);
+                assert_eq!(line.caret_x_for_index(index), x);
+                let spans = line.x_spans_for_range(index..text.len());
+                assert_eq!(spans.as_slice(), [x..line.x_for_index(text.len())]);
+            }
+            for x in -2..=f32::from(line.width) as i32 + 2 {
+                let x = gpui::px(x as f32);
+                assert_eq!(
+                    line.closest_caret_index_for_x(x),
+                    line.closest_index_for_x(x)
+                );
+            }
         }
         Ok(())
     }
