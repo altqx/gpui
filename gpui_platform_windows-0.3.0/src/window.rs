@@ -1241,13 +1241,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let (events, focus_unannounced) = {
+        let has_focused_element = tree_update
+            .tree
+            .as_ref()
+            .is_some_and(|tree| tree.root != tree_update.focus);
+        let can_announce =
+            has_focused_element && unsafe { GetForegroundWindow() } == self.inner.hwnd;
+        let (events, announces_focus) = {
             let mut a11y = self.state.a11y.borrow_mut();
             let Some(a11y) = a11y.as_mut() else {
                 return;
             };
             let events = a11y.adapter.update_if_active(|| tree_update);
-            (events, a11y.focus_unannounced.take())
+            (events, can_announce && a11y.focus_unannounced.take())
         };
         // The borrow must be dropped before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
@@ -1257,7 +1263,7 @@ impl PlatformWindow for WindowsWindow {
         if let Some(events) = events {
             events.raise();
         }
-        if focus_unannounced && unsafe { GetForegroundWindow() } == self.inner.hwnd {
+        if announces_focus {
             announce_focus(self.inner.hwnd);
         }
     }
