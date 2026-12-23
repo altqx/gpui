@@ -62,7 +62,7 @@ pub struct WindowsWindowState {
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
     /// Shared with the vsync thread, which clears it.
-    pub(crate) drawn_since_vsync: Arc<AtomicBool>,
+    pub(crate) early_frame_used: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -180,7 +180,7 @@ impl WindowsWindowState {
             min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
-            drawn_since_vsync: Arc::default(),
+            early_frame_used: Arc::default(),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -1139,10 +1139,10 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
-    /// Draws before the next vsync, once per vsync at most. `draw_window` validates the
-    /// window when it ends, so requests made while drawing wait for the vsync thread.
+    /// Draws before the next vsync. There is one early frame for each vsync, drawn or not: a throttled
+    /// frame asks again for every window that waits.
     fn schedule_frame(&self) {
-        if self.state.drawn_since_vsync.load(Ordering::Acquire) {
+        if self.state.early_frame_used.swap(true, Ordering::AcqRel) {
             return;
         }
         // SAFETY: the window is alive, and without `RDW_UPDATENOW` this only queues a WM_PAINT.
@@ -1154,7 +1154,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state.drawn_since_vsync.store(true, Ordering::Release);
+        self.state.early_frame_used.store(true, Ordering::Release);
         self.state
             .renderer
             .borrow_mut()

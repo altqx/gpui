@@ -11,6 +11,7 @@ pub(crate) struct FrameClock {
     running_since: Cell<Option<Instant>>,
     last_frame: Cell<Option<Instant>>,
     early_frame_requested: Cell<bool>,
+    early_frame_used: Cell<bool>,
 }
 
 impl FrameClock {
@@ -30,16 +31,21 @@ impl FrameClock {
         self.last_frame.set(Some(started));
     }
 
-    /// When a timer tick at `tick` has to run instead, because an early frame came before it.
-    pub fn tick_postponed_until(&self, tick: Instant) -> Option<Instant> {
-        self.next_frame_at().filter(|next| tick < *next)
+    /// Starts the next refresh, or returns when `tick` has to run instead, because an early frame came before it.
+    pub fn begin_tick(&self, tick: Instant) -> Option<Instant> {
+        let postponed = self.next_frame_at().filter(|next| tick < *next);
+        if postponed.is_none() {
+            self.early_frame_used.set(false);
+        }
+        postponed
     }
 
-    /// Returns whether the caller has to arrange a call to [`Self::take_early_frame`]. Requests
-    /// made by a running frame wait for the timer, so a throttled window can't spin.
+    /// Returns whether the caller has to arrange a call to [`Self::take_early_frame`]. There is one
+    /// for each tick, drawn or not: a throttled frame asks again for every window that waits.
     pub fn request_early_frame(&self, now: Instant) -> bool {
         self.running_since.get().is_none()
             && self.early_frame_allowed(now)
+            && !self.early_frame_used.replace(true)
             && !self.early_frame_requested.replace(true)
     }
 
@@ -77,7 +83,7 @@ mod tests {
         for microsecond in (0..200_000).step_by(100) {
             let now = start + Duration::from_micros(microsecond);
             if now >= tick {
-                match clock.tick_postponed_until(tick) {
+                match clock.begin_tick(tick) {
                     Some(later) => tick = later,
                     None => {
                         if microsecond >= 5_000 {
@@ -113,5 +119,30 @@ mod tests {
         assert!(!clock.request_early_frame(now), "one wake-up is enough");
         clock.set_refresh_interval(None);
         assert!(!clock.take_early_frame(now), "hidden before its turn");
+    }
+
+    #[test]
+    fn two_windows_that_may_not_draw_yet_wake_each_other_once_for_each_tick() {
+        let clocks = [FrameClock::default(), FrameClock::default()];
+        let start = Instant::now();
+        for tick in 0..3 {
+            let now = start + INTERVAL * tick;
+            for clock in &clocks {
+                clock.set_refresh_interval(Some(INTERVAL));
+                assert_eq!(clock.begin_tick(now), None);
+            }
+            let mut early_frames = 0;
+            clocks[0].run_frame(now, || {
+                clocks[1].request_early_frame(now);
+            });
+            while let Some(window) = clocks.iter().position(|clock| clock.take_early_frame(now)) {
+                early_frames += 1;
+                assert!(early_frames <= 2, "a busy loop");
+                clocks[window].run_frame(now, || {
+                    clocks[1 - window].request_early_frame(now);
+                });
+            }
+            assert_eq!(early_frames, 2);
+        }
     }
 }

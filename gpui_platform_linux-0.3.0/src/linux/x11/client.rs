@@ -2185,7 +2185,7 @@ impl X11ClientState {
                     let postponed = window
                         .as_ref()
                         .filter(|_| !uncapped)
-                        .and_then(|window| window.frame_clock.tick_postponed_until(instant));
+                        .and_then(|window| window.frame_clock.begin_tick(instant));
                     if let Some(window) = window
                         && postponed.is_none()
                     {

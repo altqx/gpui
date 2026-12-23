@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
-    drawn_since_vsync: Arc<AtomicBool>,
+    early_frame_used: Arc<AtomicBool>,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -512,7 +512,7 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
-                        hwnd.drawn_since_vsync.store(false, Ordering::Release);
+                        hwnd.early_frame_used.store(false, Ordering::Release);
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
@@ -800,7 +800,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
-            drawn_since_vsync: window.state.drawn_since_vsync.clone(),
+            early_frame_used: window.state.early_frame_used.clone(),
             presentable: AtomicBool::new(false),
         });
 
