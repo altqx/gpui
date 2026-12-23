@@ -1153,7 +1153,7 @@ impl X11Client {
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
-            Event::FocusIn(event) if !is_hotkey_grab(event.mode) => {
+            Event::FocusIn(event) if moves_focus(&event) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
@@ -1164,7 +1164,7 @@ impl X11Client {
                 drop(state);
                 self.enable_ime();
             }
-            Event::FocusOut(event) if !is_hotkey_grab(event.mode) => {
+            Event::FocusOut(event) if moves_focus(&event) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
@@ -2357,9 +2357,14 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
-/// Another program's global shortcut takes the keyboard only while it is held; the window keeps the focus.
-fn is_hotkey_grab(mode: xproto::NotifyMode) -> bool {
-    matches!(mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB)
+/// Whether `event` gives the window the keyboard or takes it away. Another program's global shortcut
+/// only grabs the keyboard while it is held, and a pointer event only says that the pointer is over
+/// the window while the root window has the focus, which happens when a focused window closes.
+fn moves_focus(event: &xproto::FocusInEvent) -> bool {
+    !matches!(
+        event.mode,
+        xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB
+    ) && event.detail != xproto::NotifyDetail::POINTER
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the
@@ -3064,6 +3069,26 @@ fn next_refresh_instant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_change_of_focus_counts() {
+        use xproto::{NotifyDetail as Detail, NotifyMode as Mode};
+        let counts = |mode, detail| {
+            moves_focus(&xproto::FocusInEvent {
+                response_type: xproto::FOCUS_IN_EVENT,
+                detail,
+                sequence: 0,
+                event: 1,
+                mode,
+            })
+        };
+        assert!(counts(Mode::NORMAL, Detail::NONLINEAR));
+        assert!(counts(Mode::NORMAL, Detail::ANCESTOR));
+        assert!(counts(Mode::WHILE_GRABBED, Detail::NONLINEAR));
+        assert!(!counts(Mode::NORMAL, Detail::POINTER));
+        assert!(!counts(Mode::GRAB, Detail::NONLINEAR));
+        assert!(!counts(Mode::UNGRAB, Detail::NONLINEAR));
+    }
 
     #[test]
     fn next_refresh_instant_keeps_refresh_cadence_unless_uncapped() {
