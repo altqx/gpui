@@ -374,10 +374,7 @@ mod tests {
         Foundation::HMODULE,
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_WARP,
-            Direct3D11::{
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
-                D3D11_SDK_VERSION, D3D11CreateDevice,
-            },
+            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
         },
     };
 
@@ -481,7 +478,7 @@ mod tests {
     fn a_shape_the_device_refuses_is_tried_once_and_others_still_work() {
         let (device, context) = warp_device();
         let uploads = D3D11VideoUploads::new(&device, &context);
-        let too_wide = 2 * D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        let too_wide = 1 << 31;
         for _ in 0..3 {
             assert!(uploads.take(FORMAT, too_wide, SIZE.1).is_none());
             uploads.map_buffers();
