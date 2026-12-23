@@ -1,10 +1,11 @@
 use crate::directx_renderer::{dxgi_texel_bytes, video_plane_dxgi_formats};
 use anyhow::{Context as _, Result};
-use gpui::{VideoPixelFormat, VideoPlane, VideoUpload, VideoUploads};
+use gpui::{VideoFrameData, VideoPixelFormat, VideoPlane, VideoUpload, VideoUploads};
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::thread::ThreadId;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP,
@@ -174,8 +175,9 @@ pub(crate) struct D3D11VideoUploads(Arc<Pool>);
 
 struct Pool {
     device: ID3D11Device,
-    /// Used on the window's thread only.
+    /// Used on `window_thread` only.
     context: ID3D11DeviceContext,
+    window_thread: ThreadId,
     buffers: Mutex<Buffers>,
 }
 
@@ -190,6 +192,7 @@ impl D3D11VideoUploads {
         Self(Arc::new(Pool {
             device: device.clone(),
             context: context.clone(),
+            window_thread: std::thread::current().id(),
             buffers: Mutex::default(),
         }))
     }
@@ -278,8 +281,14 @@ impl std::fmt::Debug for D3D11VideoUpload {
 }
 
 impl D3D11VideoUpload {
-    pub(crate) fn belongs_to(&self, uploads: &D3D11VideoUploads) -> bool {
+    pub(crate) fn fits(&self, uploads: &D3D11VideoUploads, frame: &VideoFrameData) -> bool {
+        let shape = Shape {
+            format: frame.format,
+            width: frame.width,
+            height: frame.height,
+        };
         Arc::ptr_eq(&self.uploads.0, &uploads.0)
+            && self.staging.as_ref().is_some_and(|own| own.shape == shape)
     }
 
     pub(crate) fn copy_to(&self, targets: [Option<&ID3D11Texture2D>; 3]) {
@@ -317,6 +326,9 @@ impl VideoUpload for D3D11VideoUpload {
         let Pool {
             device, context, ..
         } = &*self.uploads.0;
+        if std::thread::current().id() != self.uploads.0.window_thread {
+            return None;
+        }
         let shape = self.staging.as_ref()?.shape;
         let readable = Staging::new(device, shape, D3D11_CPU_ACCESS_READ).log_err()?;
         self.copy_to(readable.textures.each_ref().map(Option::as_ref));

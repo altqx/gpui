@@ -2419,14 +2419,14 @@ impl WgpuRendererCore {
             if let Some(upload) = &frame.upload {
                 let upload = (&**upload as &dyn std::any::Any).downcast_ref::<WgpuVideoUpload>();
                 let uploads = self.resources.video_uploads.as_deref();
-                match upload.filter(|upload| uploads.is_some_and(|own| upload.belongs_to(own))) {
+                match upload.filter(|upload| uploads.is_some_and(|own| upload.fits(own, frame))) {
                     Some(_) if entry.generation == Some(frame.generation) => {}
                     Some(upload) => {
                         let (y, u, v) = (&entry.y_texture, &entry.u_texture, &entry.v_texture);
                         upload.copy_to(encoder, [Some(y), u.as_ref(), v.as_ref()]);
                         entry.generation = Some(frame.generation);
                     }
-                    // Its device is gone, and the memory with it.
+                    // Its device is gone, and the memory with it, or it holds another shape.
                     None => drop(self.resources.video_surfaces.remove(&paint.surface_id)),
                 }
                 continue;
@@ -3949,6 +3949,23 @@ mod tests {
             let read_back = draw_video(&mut renderer, &Arc::new(read_back))?;
             assert_eq!(read_back, expected, "{format:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_upload_of_another_shape_is_not_drawn() -> anyhow::Result<()> {
+        use gpui::VideoUploads as _;
+        let format = VideoPixelFormat::Yuv420p8;
+        let (mut renderer, uploads) = renderer_with_uploads()?;
+        let wrong = video_frame(format, 1, uploads.take(format, 64, 36));
+        assert!(wrong.upload.is_some());
+        let picture = draw_video(&mut renderer, &wrong)?;
+        let first = picture.get_pixel(0, 0);
+        assert!(picture.pixels().all(|pixel| pixel == first), "drawn");
+
+        let right = video_frame(format, 2, uploads.take(format, 128, 72));
+        let expected = draw_video(&mut renderer, &video_frame(format, 2, None))?;
+        assert_eq!(draw_video(&mut renderer, &right)?, expected);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 use crate::DeviceErrorState;
 use anyhow::{Context as _, Result};
 use ash::vk;
-use gpui::{VideoPixelFormat, VideoPlane, VideoUpload, VideoUploads};
+use gpui::{VideoFrameData, VideoPixelFormat, VideoPlane, VideoUpload, VideoUploads};
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use std::ptr::NonNull;
@@ -269,6 +269,7 @@ impl VideoUploads for WgpuVideoUploads {
         })?;
         Some(Box::new(WgpuVideoUpload {
             slot: Arc::new(slot),
+            shape: (format, width, height),
             layout,
             queue: Arc::clone(&self.queue),
             device: Arc::clone(&self.device),
@@ -295,6 +296,7 @@ impl Drop for WgpuVideoUploads {
 
 pub(crate) struct WgpuVideoUpload {
     slot: Arc<Slot>,
+    shape: (VideoPixelFormat, u32, u32),
     layout: FrameLayout,
     queue: Arc<wgpu::Queue>,
     /// Dropped after `slot`, whose memory belongs to it.
@@ -310,8 +312,9 @@ impl std::fmt::Debug for WgpuVideoUpload {
 }
 
 impl WgpuVideoUpload {
-    pub(crate) fn belongs_to(&self, uploads: &WgpuVideoUploads) -> bool {
+    pub(crate) fn fits(&self, uploads: &WgpuVideoUploads, frame: &VideoFrameData) -> bool {
         Arc::ptr_eq(&self.device, &uploads.device)
+            && self.shape == (frame.format, frame.width, frame.height)
     }
 
     /// The buffer for commands of one submission. wgpu keeps the slot until the GPU has finished them.

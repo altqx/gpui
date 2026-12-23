@@ -1014,7 +1014,8 @@ impl D3D11Renderer {
                 && let Some(upload) = &frame.upload
             {
                 let upload = (&**upload as &dyn std::any::Any).downcast_ref::<D3D11VideoUpload>();
-                let Some(upload) = upload.filter(|upload| upload.belongs_to(&devices.video_uploads))
+                let Some(upload) =
+                    upload.filter(|upload| upload.fits(&devices.video_uploads, frame))
                 else {
                     self.video_surfaces.remove(&paint.surface_id);
                     continue;
