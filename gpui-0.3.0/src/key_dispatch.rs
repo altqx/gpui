@@ -860,6 +860,7 @@ mod tests {
             window.focus(&focus_handle, cx);
             window.activate_window();
         });
+        cx.run_until_parked();
 
         (cx, action_count, secondary_action_count)
     }
@@ -1471,6 +1472,23 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[crate::test]
+    fn a_modifier_held_while_the_window_changes_hands_is_no_tap(cx: &mut TestAppContext) {
+        let (cx, _, _) = setup_pending_input_test(cx, []);
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+
+        for active in [false, true] {
+            cx.simulate_modifiers_change(Modifiers::alt());
+            let window = cx.window_handle();
+            cx.test_window(window).simulate_active_status_change(active);
+            cx.simulate_modifiers_change(Modifiers::none());
+            assert!(observed_keystrokes.borrow().is_empty(), "active: {active}");
+        }
+
+        simulate_modifier_tap(cx, Modifiers::alt());
+        assert_eq!(observed_keystrokes.borrow().len(), 1);
     }
 
     #[crate::test]

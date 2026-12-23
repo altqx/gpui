@@ -829,15 +829,6 @@ impl WindowsWindowInner {
         if activated {
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
-
-            if let Some(mut func) = this.state.callbacks.input.take() {
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                func(input);
-                this.state.callbacks.input.set(Some(func));
-            }
         }
 
         self.executor
@@ -845,6 +836,13 @@ impl WindowsWindowInner {
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
+                }
+                if activated && let Some(mut func) = this.state.callbacks.input.take() {
+                    func(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers: current_modifiers(),
+                        capslock: current_capslock(),
+                    }));
+                    this.state.callbacks.input.set(Some(func));
                 }
             })
             .detach();

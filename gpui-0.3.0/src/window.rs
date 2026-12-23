@@ -2568,6 +2568,10 @@ impl Window {
                         }
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
+                        window.pending_modifier = ModifierState {
+                            modifiers: window.modifiers,
+                            saw_other_input: true,
+                        };
                         window
                             .activation_observers
                             .clone()
