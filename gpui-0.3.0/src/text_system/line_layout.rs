@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -571,6 +573,29 @@ impl WrappedLineLayout {
         line_height: Pixels,
     ) -> Result<usize, usize> {
         self._index_for_position(position, line_height, true)
+    }
+
+    /// How far right the row is painted from the left edge of the space it is aligned in.
+    pub(crate) fn row_offset(&self, row: usize, align: TextAlign, align_width: Pixels) -> Pixels {
+        let boundary_x = |boundary: &WrapBoundary| {
+            self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                .position
+                .x
+        };
+        let start = row
+            .checked_sub(1)
+            .and_then(|previous| self.wrap_boundaries.get(previous))
+            .map_or(Pixels::ZERO, boundary_x);
+        let end = self
+            .wrap_boundaries
+            .get(row)
+            .map_or(self.unwrapped_layout.width, boundary_x);
+        let free = align_width - (end - start);
+        match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => free / 2.0,
+            TextAlign::Right => free,
+        }
     }
 
     fn _index_for_position(

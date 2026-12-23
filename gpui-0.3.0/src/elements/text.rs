@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -594,6 +594,7 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
+    text_align: TextAlign,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -778,6 +779,7 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
+                text_align: text_style.text_align,
                 size: Some(size),
                 bounds: None,
             });
@@ -802,6 +804,7 @@ impl TextLayoutInner {
             line_height: self.line_height,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
+            text_align: self.text_align,
             size: self.size,
             bounds: None,
         }
@@ -950,7 +953,10 @@ impl TextLayout {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
-                let position_within_line = position - line_origin;
+                let mut position_within_line = position - line_origin;
+                let row = (position_within_line.y / line_height) as usize;
+                position_within_line.x -=
+                    line.row_offset(row, element_state.text_align, bounds.size.width);
                 match line.index_for_position(position_within_line, line_height) {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
@@ -985,7 +991,10 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                let mut position = line.position_for_index(ix_within_line, line_height)?;
+                let row = (position.y / line_height).round() as usize;
+                position.x += line.row_offset(row, element_state.text_align, bounds.size.width);
+                return Some(line_origin + position);
             }
         }
 
@@ -1452,6 +1461,60 @@ mod tests {
 
             let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
             assert!(!changed.reuse_measurement(&mut next));
+        });
+    }
+
+    #[crate::test]
+    fn aligned_text_answers_for_the_place_it_is_painted_at(cx: &mut crate::TestAppContext) {
+        use crate::{point, px, size};
+
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let text = SharedString::from("Several words that wrap in a narrow parent\nand end");
+            let bounds = Bounds::new(point(px(20.), px(30.)), size(px(120.), px(400.)));
+            let mut laid_out = |align| {
+                let layout = TextLayout::default();
+                let style = crate::TextStyleRefinement {
+                    text_align: Some(align),
+                    ..Default::default()
+                };
+                window.with_text_style(Some(style), |window| {
+                    layout.measurement(text.clone(), None, window).measure(
+                        size(Some(bounds.size.width), None),
+                        Size::default(),
+                        true,
+                        window,
+                        cx,
+                    );
+                });
+                layout.prepaint(bounds, &text);
+                layout
+            };
+            let left = laid_out(TextAlign::Left);
+            let centered = laid_out(TextAlign::Center);
+            let right = laid_out(TextAlign::Right);
+
+            let rows = left.wrapped_text();
+            assert!(rows.lines().count() > 2);
+            let mut start = 0;
+            for row in rows.lines() {
+                let end = start + row.len();
+                let free = bounds.right() - left.position_for_index(end).unwrap().x;
+                assert!(free > px(0.));
+                for (layout, offset) in [(&left, px(0.)), (&centered, free / 2.), (&right, free)] {
+                    for index in [start + 1, end] {
+                        let mut expected = left.position_for_index(index).unwrap();
+                        expected.x += offset;
+                        let actual = layout.position_for_index(index).unwrap();
+                        assert!((actual.x - expected.x).abs() < px(0.1), "{row:?}");
+                        assert_eq!(actual.y, expected.y);
+                    }
+                    let inside =
+                        layout.position_for_index(start + 1).unwrap() + point(px(1.), px(1.));
+                    assert_eq!(layout.index_for_position(inside), Ok(start + 1));
+                }
+                start = end + usize::from(text[end..].starts_with('\n'));
+            }
         });
     }
 
