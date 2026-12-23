@@ -2000,10 +2000,10 @@ mod tests {
     #[test]
     fn words_cached_in_one_direction_are_not_drawn_in_the_other() -> Result<()> {
         for (first, then) in [
-            ("\u{202e}20\u{202c}", "20"),
-            ("20", "\u{202e}20\u{202c}"),
-            ("20 \u{202e}20\u{202c}", "\u{202e}20\u{202c} 20"),
-            ("( a", "( \u{5d0}"),
+            ("\u{202e}20 a\u{202c}", "20"),
+            ("20", "\u{202e}20 a\u{202c}"),
+            ("20 \u{202e}20 a\u{202c}", "\u{202e}20 a\u{202c} 20"),
+            (") a", ") \u{5d0}"),
         ] {
             let expected = layout_text(&text_system()?, then)?;
             let warm = text_system()?;
@@ -2014,7 +2014,7 @@ mod tests {
                 "{then:?} after {first:?}"
             );
         }
-        let layout = layout_text(&text_system()?, "20 \u{202e}20\u{202c}")?;
+        let layout = layout_text(&text_system()?, "20 \u{202e}20 a\u{202c}")?;
         let glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
         let digits: Vec<_> = glyphs
             .filter(|glyph| matches!(glyph.index, 0 | 1 | 6 | 7))

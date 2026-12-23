@@ -1478,15 +1478,15 @@ mod tests {
                     text_align: Some(align),
                     ..Default::default()
                 };
-                window.with_text_style(Some(style), |window| {
-                    layout.measurement(text.clone(), None, window).measure(
-                        size(Some(bounds.size.width), None),
-                        Size::default(),
-                        true,
-                        window,
-                        cx,
-                    );
-                });
+                window.text_style_stack.push(style);
+                layout.measurement(text.clone(), None, window).measure(
+                    size(Some(bounds.size.width), None),
+                    Size::default(),
+                    true,
+                    window,
+                    cx,
+                );
+                window.text_style_stack.pop();
                 layout.prepaint(bounds, &text);
                 layout
             };
