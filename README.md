@@ -6,6 +6,7 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ### v0.3.0-hikari.16
 
+- New `Window::redraw_before_present`: an element that measured a size its layout depends on has the frame drawn again before it is shown, so the window doesn't pass through half-finished layouts. At most two redraws for one frame.
 - On X11 a window no longer turns active and inactive again for a moment when another window of the app closes under the pointer. A list that opened in that moment closed at once.
 - A modifier key held while a window becomes active or inactive no longer counts as a tap when it is let go. After Alt+Tab back to a window, letting go of Alt put the keyboard on the app's menu bar.
 - Narrator follows the focus from the first window on. On Windows it stayed silent until the user left the window and came back, because UI Automation drops a window's focus events until Windows has announced a focus change there. Also covers windows that open in the background, as in https://github.com/zed-industries/zed/pull/66631.

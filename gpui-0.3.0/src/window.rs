@@ -1578,6 +1578,7 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    unsettled: Cell<bool>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1630,6 +1631,8 @@ pub(crate) struct InputRateTracker {
     sustain_duration: Duration,
 }
 
+/// How often one frame is drawn again for [`Window::redraw_before_present`].
+const SETTLING_REDRAWS: usize = 2;
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
@@ -2399,29 +2402,44 @@ impl Window {
                     || keep_display_fast;
                 if should_draw {
                     measure("frame duration", || {
-                        handle
-                            .update(&mut cx, |_, window, cx| {
-                                #[cfg(feature = "profiler")]
-                                window
-                                    .window_profiler
-                                    .record_frame_signal(request_frame_options.signal_at);
-                                if force_render {
-                                    // Bypass cached view reuse so we don't replay stale
-                                    // atlas tile references after a GPU device recovery.
-                                    window.refresh();
-                                }
-                                let arena_clear_needed = window.draw(cx);
-                                window.advance_scene_animations(cx);
-                                window.present();
-                                arena_clear_needed.clear(cx);
-                            })
-                            .with_context(|| {
-                                format!(
-                                    "drawing and presenting frame for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
+                        for redraws_left in (0..=SETTLING_REDRAWS).rev() {
+                            // Each pass ends its own update, so what the elements
+                            // deferred while drawing is applied before the next one.
+                            let settled = handle
+                                .update(&mut cx, |_, window, cx| {
+                                    if redraws_left == SETTLING_REDRAWS {
+                                        #[cfg(feature = "profiler")]
+                                        window
+                                            .window_profiler
+                                            .record_frame_signal(request_frame_options.signal_at);
+                                        if force_render {
+                                            // Bypass cached view reuse so we don't replay stale
+                                            // atlas tile references after a GPU device recovery.
+                                            window.refresh();
+                                        }
+                                    } else {
+                                        window.refresh();
+                                    }
+                                    let arena_clear_needed = window.draw(cx);
+                                    let settled = redraws_left == 0 || !window.unsettled.take();
+                                    if settled {
+                                        window.advance_scene_animations(cx);
+                                        window.present();
+                                    }
+                                    arena_clear_needed.clear(cx);
+                                    settled
+                                })
+                                .with_context(|| {
+                                    format!(
+                                        "drawing and presenting frame for window {:?}",
+                                        handle.window_id()
+                                    )
+                                })
+                                .log_err();
+                            if settled != Some(false) {
+                                break;
+                            }
+                        }
                     })
                 } else if needs_present {
                     handle
@@ -2824,6 +2842,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            unsettled: Cell::new(false),
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3422,6 +3441,19 @@ impl Window {
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
         self.invalidator.wake_platform();
+    }
+
+    /// Draws this frame again before it is shown, for an element that just measured a size its
+    /// layout depends on. Updates deferred while drawing are applied first. After a few redraws
+    /// the frame is shown as it is and the next one goes on from there.
+    pub fn redraw_before_present(&self) {
+        if !self.unsettled.replace(true) {
+            self.on_next_frame(|window, _| {
+                if window.unsettled.take() {
+                    window.refresh();
+                }
+            });
+        }
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -9305,6 +9337,76 @@ mod tests {
                 assert_eq!(window.focus_generation, 0);
             })
             .expect("window exists");
+    }
+
+    struct SettlingView {
+        /// The size the layout uses, which follows the measured one a frame later.
+        used: Pixels,
+        step: Pixels,
+        target: Pixels,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for SettlingView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let view = cx.entity();
+            let measured = (self.used + self.step).min(self.target);
+            canvas(
+                move |_, window, cx| {
+                    if view.read(cx).used != measured {
+                        window.redraw_before_present();
+                        window.defer(cx, move |_, cx| {
+                            view.update(cx, |view, _| view.used = measured);
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn test_unsettled_frames_are_drawn_again_before_they_are_shown(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| SettlingView {
+                used: px(0.),
+                step: px(1.),
+                target: px(0.),
+                renders,
+            }
+        });
+        let platform_window = cx.test_window(window.into());
+        let mut frame = |target: Option<f32>, step: f32| {
+            window
+                .update(cx, |view, _, cx| {
+                    if let Some(target) = target {
+                        view.target = px(target);
+                        view.step = px(step);
+                        cx.notify();
+                    }
+                })
+                .expect("window exists");
+            renders.set(0);
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+            let used = window
+                .update(cx, |view, _, _| view.used)
+                .expect("window exists");
+            (renders.get(), used)
+        };
+        frame(None, 1.);
+
+        assert_eq!(frame(Some(1.), 1.), (2, px(1.)), "one size to follow");
+        assert_eq!(frame(None, 1.), (0, px(1.)), "nothing is left to draw");
+        assert_eq!(frame(Some(6.), 1.), (3, px(4.)), "the redraws are limited");
+        assert_eq!(frame(None, 1.), (3, px(6.)), "and go on in the next frame");
     }
 
     #[gpui::test]
