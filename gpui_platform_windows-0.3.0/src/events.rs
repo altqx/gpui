@@ -100,6 +100,7 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_NCACTIVATE => self.handle_nc_activate_msg(handle, wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
@@ -813,15 +814,7 @@ impl WindowsWindowInner {
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
+        self.update_a11y_window_focus(activated);
 
         let this = self.clone();
 
@@ -856,6 +849,18 @@ impl WindowsWindowInner {
             })
             .detach();
 
+        None
+    }
+
+    /// Windows sends no `WM_ACTIVATE` when a window that opened in the background, and is already
+    /// its thread's active window, comes to the front.
+    fn handle_nc_activate_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        let is_front_with_focus = wparam.0 != 0
+            && unsafe { GetForegroundWindow() } == handle
+            && unsafe { GetFocus() } == handle;
+        if is_front_with_focus && self.update_a11y_window_focus(true) {
+            crate::window::announce_focus(handle);
+        }
         None
     }
 

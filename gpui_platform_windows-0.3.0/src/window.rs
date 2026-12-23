@@ -26,7 +26,10 @@ use windows::{
         System::{
             Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
         },
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::NotifyWinEvent, Controls::*, HiDpi::*, Input::KeyboardAndMouse::*,
+            Shell::*, WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -1223,21 +1226,28 @@ impl PlatformWindow for WindowsWindow {
             action_handler,
         );
 
+        let focus_unannounced = Rc::new(Cell::new(false));
         let activation_handler = A11yActivationHandler {
             callback: callbacks.activation,
+            focus_unannounced: focus_unannounced.clone(),
         };
 
         *self.state.a11y.borrow_mut() = Some(A11yState {
             adapter,
             activation_handler,
+            window_focused: is_focused,
+            focus_unannounced,
         });
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
+        let (events, focus_unannounced) = {
             let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
+            let Some(a11y) = a11y.as_mut() else {
+                return;
+            };
+            let events = a11y.adapter.update_if_active(|| tree_update);
+            (events, a11y.focus_unannounced.take())
         };
         // The borrow must be dropped before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
@@ -1246,6 +1256,9 @@ impl PlatformWindow for WindowsWindow {
         // `self.state.a11y`.
         if let Some(events) = events {
             events.raise();
+        }
+        if focus_unannounced && unsafe { GetForegroundWindow() } == self.inner.hwnd {
+            announce_focus(self.inner.hwnd);
         }
     }
 
@@ -1257,14 +1270,54 @@ impl PlatformWindow for WindowsWindow {
 pub(crate) struct A11yState {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
+    window_focused: bool,
+    focus_unannounced: Rc<Cell<bool>>,
+}
+
+impl WindowsWindowInner {
+    /// Returns whether the adapter took `focused` as a change.
+    pub(crate) fn update_a11y_window_focus(&self, focused: bool) -> bool {
+        let events = {
+            let Ok(mut a11y) = self.state.a11y.try_borrow_mut() else {
+                return false;
+            };
+            let Some(a11y) = a11y.as_mut() else {
+                return false;
+            };
+            if a11y.window_focused == focused {
+                return false;
+            }
+            a11y.window_focused = focused;
+            a11y.adapter.update_window_focus_state(focused)
+        };
+        if let Some(events) = events {
+            events.raise();
+        }
+        true
+    }
+}
+
+/// UI Automation drops a window's focus events until Windows itself has announced a focus change
+/// there after the window's elements became known (seen on builds 26100 and 26200, zed#66631).
+pub(crate) fn announce_focus(hwnd: HWND) {
+    unsafe {
+        NotifyWinEvent(
+            EVENT_OBJECT_FOCUS,
+            hwnd,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+        )
+    };
 }
 
 pub(crate) struct A11yActivationHandler {
     callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+    focus_unannounced: Rc<Cell<bool>>,
 }
 
 impl accesskit::ActivationHandler for A11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        self.focus_unannounced.set(true);
         (self.callback)()
     }
 }

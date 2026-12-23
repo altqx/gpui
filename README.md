@@ -7,6 +7,7 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 ### v0.3.0-hikari.16
 
 - On X11 a window no longer turns active and inactive again for a moment when another window of the app closes under the pointer. A list that opened in that moment closed at once.
+- Narrator follows the focus from the first window on. On Windows it stayed silent until the user left the window and came back, because UI Automation drops a window's focus events until Windows has announced a focus change there. Also covers windows that open in the background, as in https://github.com/zed-industries/zed/pull/66631.
 
 ### v0.3.0-hikari.15
 
