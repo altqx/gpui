@@ -1,4 +1,5 @@
 use anyhow::{Context as _, anyhow};
+use calloop::ping::Ping;
 use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
@@ -36,9 +37,10 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, wm_supports};
+use super::{FrameClock, X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, wm_supports};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -390,6 +392,8 @@ pub(crate) struct X11WindowStatePtr {
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     blocked: Rc<Cell<bool>>,
+    pub(crate) frame_clock: Rc<FrameClock>,
+    early_frame_ping: Ping,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
@@ -1068,6 +1072,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         supports_xinput_gestures: bool,
         is_bgr: bool,
+        early_frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -1090,6 +1095,8 @@ impl X11Window {
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             blocked: Rc::default(),
+            frame_clock: Rc::default(),
+            early_frame_ping,
             xcb: xcb.clone(),
             x_window,
         };
@@ -1371,14 +1378,15 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+    pub fn refresh(&self, started: Instant, mut request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
             // so every frame request must rebuild stale atlas references after recovery.
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
-            fun(request_frame_options);
+            self.frame_clock
+                .run_frame(started, || fun(request_frame_options));
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
     }
@@ -2162,7 +2170,14 @@ impl PlatformWindow for X11Window {
         Ok(Box::new(move || readback.wait()))
     }
 
+    fn schedule_frame(&self) {
+        if self.0.frame_clock.request_early_frame(Instant::now()) {
+            self.0.early_frame_ping.ping();
+        }
+    }
+
     fn draw(&self, scene: &Scene) {
+        self.0.frame_clock.frame_drawn();
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {

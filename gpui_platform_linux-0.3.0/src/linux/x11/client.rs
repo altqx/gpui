@@ -185,6 +185,7 @@ pub struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
+    early_frame_ping: calloop::ping::Ping,
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
@@ -509,6 +510,9 @@ impl X11Connection {
             None
         };
 
+        let (early_frame_ping, early_frame_source) =
+            calloop::ping::make_ping().context("failed to create the X11 frame ping")?;
+
         let background_executor = common.borrow().background_executor.clone();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
@@ -523,6 +527,7 @@ impl X11Connection {
                 last_modifiers_changed_event: Modifiers::default(),
                 last_capslock_changed_event: Capslock::default(),
                 loop_handle: handle.clone(),
+                early_frame_ping,
                 common,
                 last_click: Instant::now(),
                 last_mouse_button: None,
@@ -569,7 +574,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, background_executor, early_frame_source)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -584,6 +589,7 @@ impl X11Client {
         &self,
         handle: &LoopHandle<'static, ()>,
         background_executor: gpui::BackgroundExecutor,
+        early_frame_source: calloop::ping::PingSource,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
         let xcb_connection = self.0.borrow().xcb_connection.clone();
@@ -609,6 +615,18 @@ impl X11Client {
                 },
             )
             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
+
+        let token = handle
+            .insert_source(early_frame_source, {
+                let this = this.clone();
+                move |(), (), _| {
+                    if let Some(client) = this.get_client() {
+                        client.draw_early_frames();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize the X11 frame ping: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
         let token = handle
@@ -663,6 +681,34 @@ impl X11Client {
 
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
+    }
+
+    fn draw_early_frames(&self) {
+        let (windows, xcb_connection) = {
+            let state = self.0.borrow();
+            let now = Instant::now();
+            let windows = state
+                .windows
+                .values()
+                .filter(|window| window.frame_clock.take_early_frame(now))
+                .map(|window| window.window.clone())
+                .collect::<Vec<_>>();
+            (windows, state.xcb_connection.clone())
+        };
+        for window in windows {
+            let started = Instant::now();
+            window.refresh(
+                started,
+                RequestFrameOptions {
+                    require_presentation: false,
+                    force_render: false,
+                    signal_at: PlatformFrameSignal::capture(|| started),
+                    signal_source: FrameRequestSource::LocalSchedule,
+                },
+            );
+        }
+        // Drawing can read events into xcb's queue, where they don't wake the loop.
+        self.process_x11_events(&xcb_connection).log_err();
     }
 
     pub fn process_x11_events(
@@ -826,12 +872,16 @@ impl X11Client {
                     .get(&x_window)
                     .and_then(|window| window.is_mapped.then(|| window.window.clone()));
                 if let Some(window) = window {
-                    window.refresh(RequestFrameOptions {
-                        require_presentation: true,
-                        force_render: false,
-                        signal_at: PlatformFrameSignal::capture(Instant::now),
-                        signal_source: FrameRequestSource::NativeCallback,
-                    });
+                    let started = Instant::now();
+                    window.refresh(
+                        started,
+                        RequestFrameOptions {
+                            require_presentation: true,
+                            force_render: false,
+                            signal_at: PlatformFrameSignal::capture(|| started),
+                            signal_source: FrameRequestSource::NativeCallback,
+                        },
+                    );
                 }
             }
 
@@ -1787,6 +1837,7 @@ impl X11Client {
             parent_window,
             supports_xinput_gestures,
             is_bgr,
+            state.early_frame_ping.clone(),
         )?;
         check_reply(
             || "Failed to set XdndAware property",
@@ -2044,6 +2095,7 @@ impl X11ClientState {
                 }),
             ) => {
                 self.loop_handle.remove(event_loop_token);
+                window_ref.frame_clock.set_refresh_interval(None);
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
@@ -2111,6 +2163,9 @@ impl X11ClientState {
         x_window: xproto::Window,
         refresh_rate: Duration,
     ) -> RegistrationToken {
+        if let Some(window) = self.windows.get(&x_window) {
+            window.frame_clock.set_refresh_interval(Some(refresh_rate));
+        }
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
@@ -2118,29 +2173,37 @@ impl X11ClientState {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
-                    let xcb_connection = {
-                        let mut state = client.0.borrow_mut();
-                        let xcb_connection = state.xcb_connection.clone();
-                        if let Some(window) = state.windows.get_mut(&x_window) {
-                            let window = window.window.clone();
-                            drop(state);
-                            window.refresh(RequestFrameOptions {
+                    let (window, xcb_connection) = {
+                        let state = client.0.borrow();
+                        let window = state.windows.get(&x_window);
+                        (
+                            window.map(|window| window.window.clone()),
+                            state.xcb_connection.clone(),
+                        )
+                    };
+                    let uncapped = super::uncapped_frames();
+                    let postponed = window
+                        .as_ref()
+                        .filter(|_| !uncapped)
+                        .and_then(|window| window.frame_clock.tick_postponed_until(instant));
+                    if let Some(window) = window
+                        && postponed.is_none()
+                    {
+                        window.refresh(
+                            instant,
+                            RequestFrameOptions {
                                 require_presentation: false,
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
-                            });
-                        }
-                        xcb_connection
-                    };
+                            },
+                        );
+                    }
                     client.process_x11_events(&xcb_connection).log_err();
 
-                    calloop::timer::TimeoutAction::ToInstant(next_refresh_instant(
-                        instant,
-                        Instant::now(),
-                        refresh_rate,
-                        super::uncapped_frames(),
-                    ))
+                    calloop::timer::TimeoutAction::ToInstant(postponed.unwrap_or_else(|| {
+                        next_refresh_instant(instant, Instant::now(), refresh_rate, uncapped)
+                    }))
                 }
             })
             .expect("Failed to initialize window refresh timer")
