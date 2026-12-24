@@ -846,18 +846,23 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
+        if self.state.is_fullscreen() || wparam.0 == 0 {
             return None;
         }
 
         unsafe {
             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-            let saved_top = (*params).rgrc[0].top;
+            let window_rect = (*params).rgrc[0];
             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            (*params).rgrc[0].top = saved_top;
+            let client_rect = &mut (*params).rgrc[0];
+            if self.hide_title_bar {
+                client_rect.top = window_rect.top;
+            }
             if self.state.is_maximized() {
-                let dpi = GetDpiForWindow(handle);
-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
+                if self.hide_title_bar {
+                    client_rect.top += get_frame_thicknessx(GetDpiForWindow(handle));
+                }
+                keep_in_work_area(client_rect, &window_rect);
             }
             Some(result.0 as isize)
         }
@@ -1920,6 +1925,27 @@ pub(crate) fn current_modifiers() -> Modifiers {
 pub(crate) fn current_capslock() -> Capslock {
     let on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 } > 0;
     Capslock { on }
+}
+
+/// Windows maximizes `WS_EX_TOOLWINDOW` windows over the whole monitor, so their lowest part lies
+/// under the taskbar.
+fn keep_in_work_area(client_rect: &mut RECT, window_rect: &RECT) {
+    let mut monitor_info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both calls only read or fill the values passed to them.
+    let found = unsafe {
+        let monitor = MonitorFromRect(window_rect, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut monitor_info)
+    };
+    if found.as_bool() {
+        let work_area = monitor_info.rcWork;
+        client_rect.left = client_rect.left.max(work_area.left);
+        client_rect.top = client_rect.top.max(work_area.top);
+        client_rect.right = client_rect.right.min(work_area.right);
+        client_rect.bottom = client_rect.bottom.min(work_area.bottom);
+    }
 }
 
 // there is some additional non-visible space when talking about window
