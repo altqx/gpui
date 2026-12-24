@@ -276,14 +276,14 @@ impl<'a> FontFallbackIter<'a> {
             .is_some_and(|face| face.families.iter().any(|(name, _)| name == family_name))
     }
 
-    fn default_font_match_key(&self) -> Option<&FontMatchKey> {
+    fn default_font_match_key(&mut self) -> Option<FontMatchKey> {
         let default_family = self.default_families[self.default_i - 1];
-        let default_family_name = self.font_system.db().family_name(default_family);
-
-        self.font_match_keys
-            .iter()
-            .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+        let font_match_keys = self.font_match_keys;
+        font_match_keys.iter().copied().find(|m_key| {
+            let default_family_name = self.font_system.db().family_name(default_family);
+            self.face_contains_family(m_key.id, default_family_name)
+                && self.font_system.has_weight(m_key, self.ideal_weight)
+        })
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -296,16 +296,12 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
-        let font_match_keys_iter = |is_mono| {
-            self.font_match_keys.iter().filter(move |m_key| {
-                m_key.font_weight_diff == 0 || m_key.variable_weight_match || is_mono
-            })
-        };
+        let font_match_keys = self.font_match_keys;
 
         'DEF_FAM: while self.default_i < self.default_families.len() {
             self.default_i += 1;
             let is_mono = self.default_families[self.default_i - 1] == &Family::Monospace;
-            let default_font_match_key = self.default_font_match_key().copied();
+            let default_font_match_key = self.default_font_match_key();
             let word_chars_count = self.word.chars().count();
 
             macro_rules! mk_mono_fallback_info {
@@ -379,7 +375,8 @@ impl<'a> FontFallbackIter<'a> {
                 Vec::new()
             };
 
-            for m_key in font_match_keys_iter(is_mono) {
+            // Only the monospace family gets here, and it takes faces of any weight.
+            for m_key in font_match_keys {
                 if Some(m_key.id) != default_font_match_key.as_ref().map(|m_key| m_key.id) {
                     let is_mono_id = if mono_ids_for_scripts.is_empty() {
                         self.font_system.is_monospace(m_key.id)
@@ -431,8 +428,10 @@ impl<'a> FontFallbackIter<'a> {
             while self.script_i.1 < script_families.len() {
                 let script_family = script_families[self.script_i.1];
                 self.script_i.1 += 1;
-                for m_key in font_match_keys_iter(false) {
-                    if self.face_contains_family(m_key.id, script_family) {
+                for m_key in font_match_keys {
+                    if self.face_contains_family(m_key.id, script_family)
+                        && self.font_system.has_weight(m_key, self.ideal_weight)
+                    {
                         if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                             return Some(font);
                         }
@@ -454,8 +453,10 @@ impl<'a> FontFallbackIter<'a> {
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
+            for m_key in font_match_keys {
+                if self.face_contains_family(m_key.id, common_family)
+                    && self.font_system.has_weight(m_key, self.ideal_weight)
+                {
                     if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                         return Some(font);
                     }
@@ -492,5 +493,61 @@ impl Iterator for FontFallbackIter<'_> {
         let item = self.next_item(&fallbacks);
         mem::swap(&mut fallbacks, &mut self.font_system.fallbacks);
         item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::Attrs;
+
+    #[derive(Default)]
+    struct CountedFont {
+        reads: AtomicUsize,
+    }
+
+    impl AsRef<[u8]> for CountedFont {
+        fn as_ref(&self) -> &[u8] {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            &[]
+        }
+    }
+
+    #[test]
+    fn a_new_weight_reads_only_the_fonts_of_its_family_and_each_once() {
+        let mut db = fontdb::Database::new();
+        let mut add_family = |family: &str| {
+            let font = Arc::new(CountedFont::default());
+            db.push_face_info(fontdb::FaceInfo {
+                id: fontdb::ID::dummy(),
+                source: fontdb::Source::Binary(font.clone()),
+                index: 0,
+                families: alloc::vec![(family.to_string(), fontdb::Language::English_UnitedStates)],
+                post_script_name: family.to_string(),
+                style: fontdb::Style::Normal,
+                weight: fontdb::Weight::NORMAL,
+                stretch: fontdb::Stretch::Normal,
+                monospaced: false,
+            });
+            font
+        };
+        let (wanted, other) = (add_family("Wanted"), add_family("Other"));
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        for weight in [fontdb::Weight::BOLD, fontdb::Weight::LIGHT] {
+            let attrs = Attrs::new().family(Family::Name("Wanted")).weight(weight);
+            let keys = font_system.get_font_matches(&attrs);
+            let families = [&attrs.family];
+            let mut fonts =
+                FontFallbackIter::new(&mut font_system, &keys, &families, &[], "", weight);
+            fonts.default_i = 1;
+            assert_eq!(fonts.default_font_match_key(), None);
+        }
+
+        assert_eq!(wanted.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(other.reads.load(Ordering::Relaxed), 0);
     }
 }

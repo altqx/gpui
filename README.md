@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.19
+
+- Linux: the first text in a new font style no longer opens every installed font file on the UI thread. `cosmic-text` 0.19.0 is now part of this fork; it looks for a variable weight only in fonts of the wanted family, once per font. Patch `cosmic-text` to this fork too.
+
 ### v0.3.0-hikari.18
 
 - New on `ShapedLine`, for text fields with Arabic or Hebrew: `caret_x_for_index`, `closest_caret_index_for_x`, `x_spans_for_range` and `has_right_to_left`. They give the caret, the character under a click and the boxes of a selection where the text is drawn. `x_for_index` and `closest_index_for_x` count from the left edge and stay as they were; a line without right-to-left text gets the same values from both.
