@@ -1419,6 +1419,19 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Report this element as the focused node in the accessibility tree
+    /// wherever real keyboard focus is, for as long as it is drawn.
+    ///
+    /// For overlays such as menus that take their keys with an interceptor and
+    /// leave keyboard focus on the element behind them: set this on the
+    /// highlighted row. The element must also have a [`role`][Self::role] (and
+    /// an id). When several elements ask, the one drawn last wins, so a submenu
+    /// goes before its parent.
+    fn aria_overlay_focus(mut self) -> Self {
+        self.interactivity().report_overlay_focus = true;
+        self
+    }
+
     /// Contribute synthetic accessibility nodes — nodes that don't correspond
     /// to any element — as children of this element's a11y node. For example,
     /// text runs describing an editor's text content.
@@ -2284,6 +2297,7 @@ pub struct Interactivity {
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
+    pub(crate) report_overlay_focus: bool,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2439,6 +2453,13 @@ impl Interactivity {
                 window
                     .a11y
                     .set_active_descendant(global_id.accesskit_node_id());
+            }
+        }
+        if self.report_overlay_focus && window.a11y.is_active() {
+            if let Some(global_id) = global_id {
+                window
+                    .a11y
+                    .set_overlay_focus(global_id.accesskit_node_id());
             }
         }
         window.with_optional_element_state::<InteractiveElementState, _>(

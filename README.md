@@ -4,6 +4,14 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.21
+
+- New `aria_overlay_focus` on elements: a menu that takes its keys with an interceptor and leaves the keyboard focus behind it can report its highlighted row to screen readers. `aria_active_descendant` only counts inside the focused element, so such menus were silent.
+
+### v0.3.0-hikari.20
+
+- `Window::show_window_menu` works on Windows: it opens the system's window menu, with the entries that don't apply to the window greyed out.
+
 ### v0.3.0-hikari.19
 
 - Linux: the first text in a new font style no longer opens every installed font file on the UI thread. `cosmic-text` 0.19.0 is now part of this fork; it looks for a variable weight only in fonts of the wanted family, once per font. Patch `cosmic-text` to this fork too.

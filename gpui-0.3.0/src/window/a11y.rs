@@ -303,8 +303,19 @@ impl A11y {
         }
     }
 
+    pub(crate) fn set_overlay_focus(&mut self, node_id: NodeId) {
+        self.current
+            .active_descendant_claims
+            .push(ActiveDescendantClaim::Overlay(node_id));
+        if self.nodes.has_node(node_id) {
+            self.nodes.overlay_focus = Some(node_id);
+        }
+    }
+
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
-        self.current.active_descendant_claims.push(node_id);
+        self.current
+            .active_descendant_claims
+            .push(ActiveDescendantClaim::InFocused(node_id));
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -344,7 +355,7 @@ impl A11y {
         self.debug.capture(
             &update,
             self.nodes.focus,
-            self.nodes.active_descendant,
+            self.nodes.overlay_focus.or(self.nodes.active_descendant),
             self.window_title.as_ref(),
             frame,
         );
@@ -427,7 +438,18 @@ impl A11y {
             &previous.active_descendant_claims,
             range.start.active_descendant_claims..range.end.active_descendant_claims,
         ) {
-            self.current.active_descendant_claims.push(*claim);
+            let claim = match claim {
+                ActiveDescendantClaim::Overlay(id) => {
+                    self.set_overlay_focus(*id);
+                    continue;
+                }
+                ActiveDescendantClaim::InFocused(id) => {
+                    self.current
+                        .active_descendant_claims
+                        .push(ActiveDescendantClaim::InFocused(*id));
+                    id
+                }
+            };
             let Some(focused) = self.nodes.focus else {
                 continue;
             };
@@ -503,12 +525,19 @@ pub(crate) struct A11yPrepaintIndex {
     active_descendant_claims: usize,
 }
 
+/// A node that asked to be reported as focused instead of the focused element.
+#[derive(Clone, Copy, Debug)]
+enum ActiveDescendantClaim {
+    InFocused(NodeId),
+    Overlay(NodeId),
+}
+
 #[derive(Default)]
 struct A11yFrameRecord {
     nodes: Vec<(NodeId, accesskit::Node)>,
     focusables: Vec<(NodeId, FocusId)>,
     bounds: Vec<(NodeId, Bounds<Pixels>)>,
-    active_descendant_claims: Vec<NodeId>,
+    active_descendant_claims: Vec<ActiveDescendantClaim>,
     action_listeners: Vec<(NodeId, Action, Option<A11yActionListener>)>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
@@ -598,6 +627,7 @@ pub(crate) struct A11yNodeBuilder {
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
     active_descendant: Option<NodeId>,
+    overlay_focus: Option<NodeId>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
@@ -611,6 +641,7 @@ impl A11yNodeBuilder {
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
+            overlay_focus: None,
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
         }
@@ -711,6 +742,7 @@ impl A11yNodeBuilder {
         self.nodes_stack.push(root_node);
         self.focus = None;
         self.active_descendant = None;
+        self.overlay_focus = None;
     }
 
     /// Returns whether a node with the given ID has been pushed in this frame.
@@ -785,7 +817,7 @@ impl A11yNodeBuilder {
             }
         }
 
-        let focus = match self.active_descendant {
+        let focus = match self.overlay_focus.or(self.active_descendant) {
             Some(id) if self.has_node(id) => id,
             Some(id) => {
                 if cfg!(debug_assertions) {
@@ -1108,6 +1140,29 @@ mod tests {
         a11y.nodes.pop(); // second
 
         a11y.nodes.pop(); // container
+    }
+
+    #[test]
+    fn overlay_row_is_reported_while_focus_stays_behind_the_overlay() {
+        let mut a11y = new_a11y();
+        let [grid, line, menu, row] = [1, 2, 3, 4].map(NodeId);
+
+        assert!(a11y.nodes.push(grid, test_node()));
+        a11y.set_focusable(grid, FocusId::default());
+        a11y.set_focus(grid);
+        assert!(a11y.nodes.push(line, test_node()));
+        a11y.set_active_descendant(line);
+        a11y.nodes.pop(); // line
+        a11y.nodes.pop(); // grid
+
+        assert!(a11y.nodes.push(menu, test_node()));
+        a11y.set_overlay_focus(menu);
+        assert!(a11y.nodes.push(row, test_node()));
+        a11y.set_overlay_focus(row);
+        a11y.nodes.pop(); // row
+        a11y.nodes.pop(); // menu
+
+        assert_eq!(a11y.end_frame(Default::default()).focus, row);
     }
 
     // Node A is focused; node C (a child of the unfocused node B) claims the
