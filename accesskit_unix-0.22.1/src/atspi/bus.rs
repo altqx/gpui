@@ -414,7 +414,7 @@ impl Bus {
         let Ok(item) = cache_item_for_node(self.unique_name().inner(), &node) else {
             return Ok(());
         };
-        self.emit_cache_signal("AddAccessible", &item).await
+        self.emit_cache_signal("AddAccessible", item).await
     }
 
     pub(crate) async fn emit_cache_remove(&self, adapter_id: usize, node_id: NodeId) -> Result<()> {
@@ -425,12 +425,12 @@ impl Bus {
                 node: node_id,
             },
         );
-        self.emit_cache_signal("RemoveAccessible", &reference).await
+        self.emit_cache_signal("RemoveAccessible", reference).await
     }
 
-    async fn emit_cache_signal<B>(&self, signal_name: &str, body: &B) -> Result<()>
+    async fn emit_cache_signal<B>(&self, signal_name: &str, argument: B) -> Result<()>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + zbus::zvariant::Type,
     {
         map_or_ignoring_recoverable_error(
             self.conn
@@ -439,7 +439,7 @@ impl Bus {
                     cache_path(),
                     InterfaceName::from_str_unchecked("org.a11y.atspi.Cache"),
                     MemberName::from_str_unchecked(signal_name),
-                    body,
+                    &cache_signal_body(argument),
                 )
                 .await,
             (),

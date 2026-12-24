@@ -18,6 +18,12 @@ pub(crate) fn object_ref(bus_name: &UniqueName, id: ObjectId) -> ObjectRefOwned 
     ObjectRef::new_owned(bus_name.to_owned(), id.path())
 }
 
+/// The body of a signal with one struct argument. Sent bare, the struct's fields become separate
+/// arguments, and libatspi ignores the signal.
+pub(crate) fn cache_signal_body<T>(argument: T) -> (T,) {
+    (argument,)
+}
+
 pub(crate) fn cache_item_for_node(
     bus_name: &UniqueName,
     node: &PlatformNode,
@@ -114,7 +120,7 @@ impl CacheInterface {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheInterface, object_ref};
+    use super::{CacheInterface, cache_signal_body, object_ref};
     use crate::atspi::ObjectId;
     use accesskit::{
         ActionHandler, ActionRequest, Node, NodeId as LocalNodeId, Role, Tree, TreeId, TreeUpdate,
@@ -255,6 +261,36 @@ mod tests {
         };
         assert_eq!(app_root.children, 1);
         assert_eq!(window.children, 1);
+    }
+
+    fn signal_signature<T: serde::Serialize + zbus::zvariant::Type>(argument: T) -> String {
+        zbus::Message::signal(
+            "/org/a11y/atspi/cache",
+            "org.a11y.atspi.Cache",
+            "AddAccessible",
+        )
+        .unwrap()
+        .build(&cache_signal_body(argument))
+        .unwrap()
+        .body()
+        .signature()
+        .to_string()
+    }
+
+    #[test]
+    fn cache_signals_have_the_signatures_libatspi_accepts() {
+        let (_adapter, iface) = cache(window_with_button());
+        let item = iface.items().unwrap().remove(0);
+        assert_eq!(
+            signal_signature(item.object.clone()),
+            "(so)",
+            "RemoveAccessible"
+        );
+        assert_eq!(
+            signal_signature(item),
+            "((so)(so)(so)iiassusau)",
+            "AddAccessible"
+        );
     }
 
     #[test]

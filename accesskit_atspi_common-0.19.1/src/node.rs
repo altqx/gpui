@@ -394,6 +394,12 @@ impl NodeWrapper<'_> {
         self.0.placeholder()
     }
 
+    fn combo_box_value(&self) -> Option<String> {
+        matches!(self.0.role(), Role::ComboBox | Role::EditableComboBox)
+            .then(|| self.0.value())
+            .flatten()
+    }
+
     fn position_in_set(&self) -> Option<String> {
         self.0.position_in_set().map(|p| (p + 1).to_string())
     }
@@ -416,6 +422,9 @@ impl NodeWrapper<'_> {
         let mut attributes = HashMap::new();
         if let Some(placeholder) = self.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
+        }
+        if let Some(value) = self.combo_box_value() {
+            attributes.insert("valuetext", value);
         }
         if let Some(position_in_set) = self.position_in_set() {
             attributes.insert("posinset", position_in_set);
@@ -2043,6 +2052,30 @@ mod tests {
         assert_eq!(
             *changes.0.lock().unwrap(),
             [(State::Expanded, true), (State::Expanded, false)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_drop_down_list_reports_its_value() -> crate::Result<()> {
+        let mut update = window_with_list(None);
+        update.nodes[1].1.set_value("Default");
+        let adapter = Adapter::new(
+            &AppContext::new(None),
+            StateChanges::default(),
+            update,
+            true,
+            WindowBounds::default(),
+            NoActions,
+        );
+        let list = adapter
+            .platform_node(adapter.root_id())
+            .child_at_index(0)?
+            .map(|id| adapter.platform_node(id))
+            .unwrap();
+        assert_eq!(
+            list.attributes()?.get("valuetext").map(String::as_str),
+            Some("Default")
         );
         Ok(())
     }

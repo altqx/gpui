@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.22
+
+- Linux: Orca reads the entries of a menu, list or dialog that opens again. AccessKit's signals for added and removed accessible nodes had a form that libatspi ignores, so everything that had closed once stayed "gone" for it. Drop-down lists also report their value.
+
 ### v0.3.0-hikari.21
 
 - New `aria_overlay_focus` on elements: a menu that takes its keys with an interceptor and leaves the keyboard focus behind it can report its highlighted row to screen readers. `aria_active_descendant` only counts inside the focused element, so such menus were silent.
