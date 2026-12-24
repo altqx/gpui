@@ -4,6 +4,11 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.24
+
+- Windows: a maximized floating window ends above the taskbar. Windows maximizes such windows over the whole monitor, so their lowest part, often the buttons, lay under the taskbar.
+- X11: a mouse that sends moves faster than the window handles them no longer keeps it from drawing. Waiting moves become one, and input gives way to drawing after 4 ms.
+
 ### v0.3.0-hikari.23
 
 - Windows: a window that opens in full screen covers the taskbar. Such a window went full screen while it waited, hidden, for its first frame, and Windows left the taskbar on top of it.
