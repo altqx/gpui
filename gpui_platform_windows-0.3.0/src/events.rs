@@ -356,7 +356,7 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+    fn handle_timer_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             let mut runnables = self.main_receiver.clone().try_iter();
             while let Some(Ok(runnable)) = runnables.next() {
@@ -366,7 +366,7 @@ impl WindowsWindowInner {
         } else if wparam.0 == FIRST_FRAME_TIMER_ID {
             // SAFETY: the timer belongs to this live window.
             unsafe { KillTimer(Some(handle), FIRST_FRAME_TIMER_ID).log_err() };
-            self.state.uncloak();
+            self.uncloak();
             Some(0)
         } else {
             None

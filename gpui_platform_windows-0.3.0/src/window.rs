@@ -218,13 +218,6 @@ impl WindowsWindowState {
         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
-    /// Shows the window if it's still waiting for its first frame.
-    pub(crate) fn uncloak(&self) {
-        if self.cloaked_until_first_frame.take() {
-            set_cloaked(self.hwnd, false);
-        }
-    }
-
     fn bounds(&self) -> Bounds<Pixels> {
         Bounds {
             origin: self.origin.get(),
@@ -326,6 +319,56 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    /// Shows the window if it's still waiting for its first frame.
+    pub(crate) fn uncloak(self: &Rc<Self>) {
+        if !self.state.cloaked_until_first_frame.take() {
+            return;
+        }
+        set_cloaked(self.hwnd, false);
+        if self.state.is_fullscreen() {
+            self.cover_taskbar();
+        }
+    }
+
+    /// Windows leaves the taskbar on top of a window that went full screen while it was cloaked,
+    /// until the window moves.
+    fn cover_taskbar(self: &Rc<Self>) {
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                if this.destroyed.get() || !this.state.is_fullscreen() {
+                    return;
+                }
+                let mut rect = RECT::default();
+                // SAFETY: `this.hwnd` is a live window owned by this thread until `destroyed` is set.
+                let found = unsafe { GetWindowRect(this.hwnd, &mut rect) };
+                if found
+                    .context("failed to get window rect")
+                    .log_err()
+                    .is_none()
+                {
+                    return;
+                }
+                for y in [rect.top + 1, rect.top] {
+                    // SAFETY: as above.
+                    unsafe {
+                        SetWindowPos(
+                            this.hwnd,
+                            None,
+                            rect.left,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    }
+                    .context("unable to move the window")
+                    .log_err();
+                }
+            })
+            .detach();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -1183,7 +1226,7 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
-        self.state.uncloak();
+        self.inner.uncloak();
     }
 
     fn capture_frame(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReadback> {

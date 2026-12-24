@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.23
+
+- Windows: a window that opens in full screen covers the taskbar. Such a window went full screen while it waited, hidden, for its first frame, and Windows left the taskbar on top of it.
+
 ### v0.3.0-hikari.22
 
 - Linux: Orca reads the entries of a menu, list or dialog that opens again. AccessKit's signals for added and removed accessible nodes had a form that libatspi ignores, so everything that had closed once stayed "gone" for it. Drop-down lists also report their value.
