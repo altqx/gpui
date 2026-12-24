@@ -3082,7 +3082,17 @@ fn replaces_waiting_move(waiting: &Event, next: &Event) -> bool {
     waiting.event == next.event
         && waiting.sourceid == next.sourceid
         && waiting.button_mask == next.button_mask
-        && waiting.mods == next.mods
+        && (
+            waiting.mods.base,
+            waiting.mods.latched,
+            waiting.mods.locked,
+            waiting.mods.effective,
+        ) == (
+            next.mods.base,
+            next.mods.latched,
+            next.mods.locked,
+            next.mods.effective,
+        )
         && next.valuator_mask.first().is_some_and(|bits| bits & 3 != 0)
         && only_position(&waiting.valuator_mask)
         && only_position(&next.valuator_mask)
