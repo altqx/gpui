@@ -31,6 +31,8 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED 
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 pub(crate) const WM_GPUI_APPEARANCE_CHANGED: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+/// Asks for the system menu at the physical screen position in `wparam` (x) and `lparam` (y).
+pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_APPEARANCE_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 pub(crate) const FIRST_FRAME_TIMER_ID: usize = 2;
@@ -80,6 +82,52 @@ struct DrawWindowGuard<'a> {
 impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
+    }
+}
+
+/// The menu Windows shows for a right-click on a system-drawn title bar.
+fn show_system_menu(handle: HWND, x: i32, y: i32) {
+    // SAFETY: `handle` is the window whose message is being handled.
+    let style = WINDOW_STYLE(unsafe { get_window_long(handle, GWL_STYLE) } as u32);
+    // SAFETY: as above.
+    let zoomed = unsafe { IsZoomed(handle).as_bool() };
+    // SAFETY: as above; the menu belongs to the window and is not freed here.
+    let menu = unsafe { GetSystemMenu(handle, false) };
+    if menu.is_invalid() {
+        return;
+    }
+    for (command, enabled) in [
+        (SC_RESTORE, zoomed),
+        (SC_MOVE, !zoomed),
+        (SC_SIZE, !zoomed && style.contains(WS_THICKFRAME)),
+        (SC_MINIMIZE, style.contains(WS_MINIMIZEBOX)),
+        (SC_MAXIMIZE, !zoomed && style.contains(WS_MAXIMIZEBOX)),
+    ] {
+        let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+        // SAFETY: `menu` is the live system menu fetched above.
+        _ = unsafe { EnableMenuItem(menu, command, MF_BYCOMMAND | state) };
+    }
+    // SAFETY: as above.
+    unsafe { SetMenuDefaultItem(menu, SC_CLOSE, 0).log_err() };
+    // SAFETY: reading a system metric has no requirements.
+    let align = match unsafe { GetSystemMetrics(SM_MENUDROPALIGNMENT) } {
+        0 => TPM_LEFTALIGN,
+        _ => TPM_RIGHTALIGN,
+    };
+    let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | align;
+    // SAFETY: `menu` and `handle` are live; the call returns when the menu closes.
+    let chosen = unsafe { TrackPopupMenu(menu, flags, x, y, None, handle, None) };
+    if chosen.0 != 0 {
+        // SAFETY: posting a message has no memory requirements.
+        unsafe {
+            PostMessageW(
+                Some(handle),
+                WM_SYSCOMMAND,
+                WPARAM(chosen.0 as usize),
+                LPARAM(0),
+            )
+            .log_err()
+        };
     }
 }
 
@@ -165,6 +213,10 @@ impl WindowsWindowInner {
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
+            WM_GPUI_SHOW_WINDOW_MENU => {
+                show_system_menu(handle, wparam.0 as i32, lparam.0 as i32);
+                Some(0)
+            }
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_APPEARANCE_CHANGED => self.handle_gpui_events(handle, msg, wparam, lparam),

@@ -1019,6 +1019,26 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let scale_factor = self.state.scale_factor.get();
+        let mut place = POINT {
+            x: (position.x.as_f32() * scale_factor).round() as i32,
+            y: (position.y.as_f32() * scale_factor).round() as i32,
+        };
+        // The menu runs its own message loop, so it opens after the current event is done.
+        // SAFETY: `hwnd` is this window's handle, alive while `self` is.
+        unsafe {
+            ClientToScreen(self.inner.hwnd, &mut place).ok().log_err();
+            PostMessageW(
+                Some(self.inner.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(place.x as usize),
+                LPARAM(place.y as isize),
+            )
+            .log_err()
+        };
+    }
+
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
     }
