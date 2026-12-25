@@ -197,12 +197,6 @@ mod tests {
                     root_renders.get() > renders_before_notify,
                     "leaf notification should redraw: {context}"
                 );
-                // A plain entity read has no dispatch-tree path to invalidate the
-                // cached panel, so refresh to run the paint callback again.
-                window
-                    .update(cx, |_, window, _| window.refresh())
-                    .expect("refresh canvas");
-                cx.run_until_parked();
                 assert_eq!(output.get(), 2, "{context}");
             }
         }
