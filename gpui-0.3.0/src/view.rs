@@ -41,7 +41,8 @@ impl AnyView {
     /// Embed this view as a cached [`ViewElement`] laid out at `style`.
     ///
     /// The rendered subtree is recycled from the previous frame unless
-    /// [Context::notify] was called on the backing entity since it was rendered
+    /// [Context::notify] was called on the backing entity or any entity
+    /// accessed while rendering, prepainting, or painting the subtree
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
@@ -249,11 +250,11 @@ impl<T: Render> View for Entity<T> {
 impl<T: Render> Entity<T> {
     /// Embed this entity as a cached [`ViewElement`] laid out at `style`.
     ///
-    /// The rendered subtree is reused until the entity is notified (or the
-    /// cached bounds / text style change). Caching requires a definite size:
-    /// a cached view is laid out from `style` and is *not* measured from its
-    /// contents. Use [`ViewElement::new`] (or `.child(entity)`) for the
-    /// uncached case.
+    /// The rendered subtree is reused until the entity or any entity accessed
+    /// while drawing the subtree is notified (or the cached bounds / text style
+    /// / rem size change). Caching requires a definite size: a cached view is
+    /// laid out from `style` and is *not* measured from its contents. Use
+    /// [`ViewElement::new`] (or `.child(entity)`) for the uncached case.
     #[track_caller]
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
         ViewElement::with_type_name(self, type_name::<T>()).cached(style)
@@ -325,6 +326,7 @@ struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    rem_size: Pixels,
     opacity: f32,
 }
 
@@ -537,6 +539,7 @@ fn prepaint_view(
             |element_state, window| {
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
+                let rem_size = window.rem_size();
                 let opacity = window.element_opacity();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
@@ -545,9 +548,15 @@ fn prepaint_view(
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
+                    && element_state.cache_key.rem_size == rem_size
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !element_state
+                        .accessed_entities
+                        .iter()
+                        .any(|id| window.dirty_entities.contains(id))
+                    && !window.has_dirty_deferred_entities(element_state.prepaint_range.clone())
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -581,6 +590,7 @@ fn prepaint_view(
                             bounds,
                             content_mask,
                             text_style,
+                            rem_size,
                             opacity,
                         },
                     },
@@ -664,4 +674,408 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        AnyView, AppContext, Bounds, Context, Entity, FocusHandle, Global, InteractiveElement,
+        IntoElement, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription,
+        TestAppContext, Window, WindowAppearance, canvas, div, px, size,
+    };
+
+    struct Model {
+        value: usize,
+    }
+
+    struct ThemeGlobal {
+        accent: usize,
+    }
+
+    impl Global for ThemeGlobal {}
+
+    struct ObservedGlobal {
+        revision: usize,
+    }
+
+    impl Global for ObservedGlobal {}
+
+    #[derive(Default)]
+    struct ViewCounters {
+        renders: Cell<usize>,
+        paints: Cell<usize>,
+        last_render_value: Cell<usize>,
+        last_paint_value: Cell<usize>,
+        last_focused: Cell<bool>,
+        last_bounds: Cell<Bounds<Pixels>>,
+        last_rem_size: Cell<Pixels>,
+        last_appearance: Cell<Option<WindowAppearance>>,
+        last_accent: Cell<usize>,
+        last_observed_revision: Cell<usize>,
+    }
+
+    struct ModelReaderView {
+        render_model: Option<Entity<Model>>,
+        paint_model: Option<Entity<Model>>,
+        focus_handle: FocusHandle,
+        counters: Rc<ViewCounters>,
+        _global_sub: Option<Subscription>,
+    }
+
+    impl ModelReaderView {
+        fn new(
+            render_model: Option<Entity<Model>>,
+            paint_model: Option<Entity<Model>>,
+            observe_global: bool,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            let global_sub = observe_global.then(|| {
+                cx.observe_global::<ObservedGlobal>(|_, cx| {
+                    cx.notify();
+                })
+            });
+            Self {
+                render_model,
+                paint_model,
+                focus_handle: cx.focus_handle(),
+                counters: Rc::new(ViewCounters::default()),
+                _global_sub: global_sub,
+            }
+        }
+    }
+
+    impl Render for ModelReaderView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.counters.renders.set(self.counters.renders.get() + 1);
+            if let Some(model) = &self.render_model {
+                self.counters.last_render_value.set(model.read(cx).value);
+            }
+            self.counters
+                .last_focused
+                .set(self.focus_handle.is_focused(window));
+            self.counters.last_rem_size.set(window.rem_size());
+            self.counters.last_appearance.set(Some(window.appearance()));
+            if let Some(theme) = cx.try_global::<ThemeGlobal>() {
+                self.counters.last_accent.set(theme.accent);
+            }
+            if let Some(observed) = cx.try_global::<ObservedGlobal>() {
+                self.counters.last_observed_revision.set(observed.revision);
+            }
+
+            let counters = self.counters.clone();
+            let paint_model = self.paint_model.clone();
+            div().size_full().track_focus(&self.focus_handle).child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, _, cx| {
+                        counters.paints.set(counters.paints.get() + 1);
+                        counters.last_bounds.set(bounds);
+                        if let Some(model) = &paint_model {
+                            counters.last_paint_value.set(model.read(cx).value);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    struct NestedCachedOuter {
+        inner: AnyView,
+        counters: Rc<ViewCounters>,
+    }
+
+    impl Render for NestedCachedOuter {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.counters.renders.set(self.counters.renders.get() + 1);
+            let mut style = StyleRefinement::default();
+            style.size.width = Some(crate::relative(1.0).into());
+            style.size.height = Some(crate::relative(1.0).into());
+            div().size_full().child(self.inner.clone().cached(style))
+        }
+    }
+
+    struct SiblingHost {
+        left: AnyView,
+        right: Entity<ModelReaderView>,
+        left_width: Pixels,
+        use_any_view: bool,
+    }
+
+    impl Render for SiblingHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let left_style = StyleRefinement::default().w(self.left_width).h_full();
+            let right_style = StyleRefinement::default().flex_1().h_full();
+            let left_element = if self.use_any_view {
+                self.left.clone().cached(left_style).into_any_element()
+            } else {
+                self.left
+                    .clone()
+                    .downcast::<ModelReaderView>()
+                    .expect("ModelReaderView")
+                    .cached(left_style)
+                    .into_any_element()
+            };
+            let right_element = self.right.clone().cached(right_style).into_any_element();
+
+            div()
+                .flex()
+                .size_full()
+                .child(left_element)
+                .child(right_element)
+        }
+    }
+
+    #[crate::test]
+    fn cached_view_invalidates_on_accessed_model_and_isolates_siblings(cx: &mut TestAppContext) {
+        for use_any_view in [true, false] {
+            let render_model = cx.new(|_| Model { value: 10 });
+            let paint_model = cx.new(|_| Model { value: 20 });
+            let left = cx.new(|cx| {
+                ModelReaderView::new(
+                    Some(render_model.clone()),
+                    Some(paint_model.clone()),
+                    false,
+                    cx,
+                )
+            });
+            let right = cx.new(|cx| ModelReaderView::new(None, None, false, cx));
+            let left_counters = left.read_with(cx, |v, _| v.counters.clone());
+            let right_counters = right.read_with(cx, |v, _| v.counters.clone());
+
+            let window = cx.open_window(size(px(400.), px(200.)), |_, _| SiblingHost {
+                left: left.clone().into(),
+                right: right.clone(),
+                left_width: px(150.),
+                use_any_view,
+            });
+            cx.run_until_parked();
+
+            assert_eq!(left_counters.renders.get(), 1);
+            assert_eq!(left_counters.paints.get(), 1);
+            assert_eq!(left_counters.last_render_value.get(), 10);
+            assert_eq!(left_counters.last_paint_value.get(), 20);
+            assert_eq!(right_counters.renders.get(), 1);
+            assert_eq!(right_counters.paints.get(), 1);
+
+            right.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(left_counters.renders.get(), 1);
+            assert_eq!(left_counters.paints.get(), 1);
+            assert_eq!(right_counters.renders.get(), 2);
+            assert_eq!(right_counters.paints.get(), 2);
+
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.run_until_parked();
+            assert_eq!(left_counters.renders.get(), 1);
+            assert_eq!(left_counters.paints.get(), 1);
+            assert_eq!(right_counters.renders.get(), 2);
+            assert_eq!(right_counters.paints.get(), 2);
+
+            render_model.update(cx, |model, cx| {
+                model.value = 11;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(left_counters.renders.get(), 2);
+            assert_eq!(left_counters.paints.get(), 2);
+            assert_eq!(left_counters.last_render_value.get(), 11);
+            assert_eq!(right_counters.renders.get(), 2);
+            assert_eq!(right_counters.paints.get(), 2);
+
+            paint_model.update(cx, |model, cx| {
+                model.value = 21;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(left_counters.renders.get(), 3);
+            assert_eq!(left_counters.paints.get(), 3);
+            assert_eq!(left_counters.last_paint_value.get(), 21);
+            assert_eq!(right_counters.renders.get(), 2);
+            assert_eq!(right_counters.paints.get(), 2);
+        }
+    }
+
+    #[crate::test]
+    fn nested_cached_view_invalidates_when_inner_model_notifies(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model { value: 1 });
+        let inner = cx.new(|cx| ModelReaderView::new(Some(model.clone()), None, false, cx));
+        let outer = cx.new(|_| NestedCachedOuter {
+            inner: inner.clone().into(),
+            counters: Rc::new(ViewCounters::default()),
+        });
+        let sibling = cx.new(|cx| ModelReaderView::new(None, None, false, cx));
+
+        let inner_counters = inner.read_with(cx, |v, _| v.counters.clone());
+        let outer_counters = outer.read_with(cx, |v, _| v.counters.clone());
+        let sibling_counters = sibling.read_with(cx, |v, _| v.counters.clone());
+
+        let window = cx.open_window(size(px(400.), px(200.)), |_, _| SiblingHost {
+            left: outer.clone().into(),
+            right: sibling.clone(),
+            left_width: px(150.),
+            use_any_view: true,
+        });
+        cx.run_until_parked();
+
+        assert_eq!(outer_counters.renders.get(), 1);
+        assert_eq!(inner_counters.renders.get(), 1);
+        assert_eq!(inner_counters.last_render_value.get(), 1);
+        assert_eq!(sibling_counters.renders.get(), 1);
+
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(outer_counters.renders.get(), 1);
+        assert_eq!(inner_counters.renders.get(), 1);
+
+        model.update(cx, |m, cx| {
+            m.value = 99;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert_eq!(outer_counters.renders.get(), 2);
+        assert_eq!(inner_counters.renders.get(), 2);
+        assert_eq!(inner_counters.last_render_value.get(), 99);
+        assert_eq!(sibling_counters.renders.get(), 1);
+        assert_eq!(sibling_counters.paints.get(), 1);
+    }
+
+    #[crate::test]
+    fn cached_view_invalidates_on_focus_bounds_rem_appearance_and_globals(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ThemeGlobal { accent: 1 });
+            cx.set_global(ObservedGlobal { revision: 1 });
+        });
+
+        let left = cx.new(|cx| ModelReaderView::new(None, None, true, cx));
+        let right = cx.new(|cx| ModelReaderView::new(None, None, false, cx));
+        let left_focus = left.read_with(cx, |v, _| v.focus_handle.clone());
+        let right_focus = right.read_with(cx, |v, _| v.focus_handle.clone());
+        let left_counters = left.read_with(cx, |v, _| v.counters.clone());
+        let right_counters = right.read_with(cx, |v, _| v.counters.clone());
+
+        let window = cx.open_window(size(px(400.), px(200.)), |_, _| SiblingHost {
+            left: left.clone().into(),
+            right: right.clone(),
+            left_width: px(150.),
+            use_any_view: true,
+        });
+        cx.run_until_parked();
+
+        assert!(!left_counters.last_focused.get());
+        assert!(!right_counters.last_focused.get());
+        assert_eq!(
+            left_counters.last_bounds.get().size,
+            size(px(150.), px(200.))
+        );
+        assert_eq!(
+            right_counters.last_bounds.get().size,
+            size(px(250.), px(200.))
+        );
+        assert_eq!(left_counters.last_accent.get(), 1);
+        assert_eq!(left_counters.last_observed_revision.get(), 1);
+
+        let renders_before = left_counters.renders.get();
+        window
+            .update(cx, |_, window, cx| window.focus(&left_focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), renders_before + 1);
+        assert!(left_counters.last_focused.get());
+        assert!(!right_counters.last_focused.get());
+
+        let renders_focused = left_counters.renders.get();
+        window
+            .update(cx, |_, window, cx| window.focus(&left_focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), renders_focused);
+
+        window
+            .update(cx, |_, window, cx| window.focus(&right_focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!left_counters.last_focused.get());
+        assert!(right_counters.last_focused.get());
+
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!left_counters.last_focused.get());
+        assert!(!right_counters.last_focused.get());
+
+        let left_before = left_counters.renders.get();
+        let right_before = right_counters.renders.get();
+        window
+            .update(cx, |host, _, cx| {
+                host.left_width = px(180.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), left_before + 1);
+        assert_eq!(right_counters.renders.get(), right_before + 1);
+        assert_eq!(
+            left_counters.last_bounds.get().size,
+            size(px(180.), px(200.))
+        );
+        assert_eq!(
+            right_counters.last_bounds.get().size,
+            size(px(220.), px(200.))
+        );
+
+        cx.simulate_window_resize(window.into(), size(px(500.), px(300.)));
+        cx.run_until_parked();
+        assert_eq!(
+            left_counters.last_bounds.get().size,
+            size(px(180.), px(300.))
+        );
+        assert_eq!(
+            right_counters.last_bounds.get().size,
+            size(px(320.), px(300.))
+        );
+
+        let left_before = left_counters.renders.get();
+        window
+            .update(cx, |_, window, cx| {
+                window.set_rem_size(px(20.));
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), left_before + 1);
+        assert_eq!(left_counters.last_rem_size.get(), px(20.));
+
+        let left_before = left_counters.renders.get();
+        let test_window = cx.test_window(window.into());
+        cx.update(|_| test_window.simulate_appearance_change(WindowAppearance::Dark));
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), left_before + 1);
+        assert_eq!(
+            left_counters.last_appearance.get(),
+            Some(WindowAppearance::Dark)
+        );
+
+        let left_before = left_counters.renders.get();
+        let right_before = right_counters.renders.get();
+        cx.update(|cx| cx.set_global(ObservedGlobal { revision: 2 }));
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), left_before + 1);
+        assert_eq!(left_counters.last_observed_revision.get(), 2);
+        assert_eq!(right_counters.renders.get(), right_before);
+
+        let left_before = left_counters.renders.get();
+        let right_before = right_counters.renders.get();
+        cx.update(|cx| {
+            cx.set_global(ThemeGlobal { accent: 7 });
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        assert_eq!(left_counters.renders.get(), left_before + 1);
+        assert_eq!(right_counters.renders.get(), right_before + 1);
+        assert_eq!(left_counters.last_accent.get(), 7);
+        assert_eq!(right_counters.last_accent.get(), 7);
+    }
 }
