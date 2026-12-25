@@ -306,9 +306,22 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
+        self.wrapper_pool.lock().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Sets application-wide fallback families appended after each font's own fallbacks
+    /// and before OS system fallbacks.
+    ///
+    /// Cached font resolution and line layouts are invalidated.
+    pub fn set_default_fallbacks(&self, fallbacks: Option<FontFallbacks>) {
+        self.platform_text_system.set_default_fallbacks(fallbacks);
+        self.font_ids_by_font.write().clear();
+        self.wrapper_pool.lock().clear();
+        self.missing_glyph_reporter.reset();
+        self.font_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Rounds every glyph advance and horizontal offset to a whole pixel, as Qt does with

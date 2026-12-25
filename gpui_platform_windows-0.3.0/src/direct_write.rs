@@ -105,6 +105,8 @@ impl Drop for DirectWriteComponents {
 struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
+    default_fallbacks: Option<FontFallbacks>,
+    fallback_cache: FxHashMap<FontFallbacks, Option<IDWriteFontFallback>>,
     fonts: Vec<FontInfo>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
@@ -126,9 +128,9 @@ impl DirectWriteTextSystem {
         unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
         let builder = unsafe { factory.CreateFontSetBuilder()? };
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
-        unsafe { GetUserDefaultLocaleName(&mut locale) };
-        let locale = HSTRING::from_wide(&locale);
-        let text_renderer = TextRendererWrapper::new(locale.clone());
+        let locale_len = unsafe { GetUserDefaultLocaleName(&mut locale) } as usize;
+        let locale = HSTRING::from_wide(&locale[..locale_len.saturating_sub(1)]);
+        let text_renderer = TextRendererWrapper::new();
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
@@ -161,6 +163,8 @@ impl DirectWriteTextSystem {
             state: RwLock::new(DirectWriteState {
                 system_font_collection,
                 custom_font_collection,
+                default_fallbacks: None,
+                fallback_cache: FxHashMap::default(),
                 fonts: Vec::new(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
@@ -178,6 +182,12 @@ impl DirectWriteTextSystem {
 impl PlatformTextSystem for DirectWriteTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.state.write().add_fonts(&self.components, fonts)
+    }
+
+    fn set_default_fallbacks(&self, fallbacks: Option<FontFallbacks>) {
+        let mut state = self.state.write();
+        state.default_fallbacks = fallbacks;
+        state.font_to_font_id.clear();
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -257,12 +267,34 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    fn resolve_fallbacks(
+        &mut self,
+        factory: &IDWriteFactory5,
+        fallbacks: Option<&FontFallbacks>,
+    ) -> Option<IDWriteFontFallback> {
+        let effective = merge_fallbacks(fallbacks, self.default_fallbacks.as_ref())?;
+        if let Some(cached) = self.fallback_cache.get(&effective) {
+            return cached.clone();
+        }
+        let built = Self::generate_font_fallbacks(
+            &effective,
+            factory,
+            &self.custom_font_collection,
+            &self.system_font_collection,
+        )
+        .log_err()
+        .flatten();
+        self.fallback_cache.insert(effective, built.clone());
+        built
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
         font: &Font,
     ) -> Option<FontId> {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
+            let fallbacks = this.resolve_fallbacks(&components.factory, font.fallbacks.as_ref());
             let info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
                 .find_map(|font_collection| unsafe {
@@ -270,7 +302,7 @@ impl DirectWriteState {
                         font,
                         font_collection,
                         &components.factory,
-                        &this.system_font_collection,
+                        fallbacks.clone(),
                         &components.system_ui_font_name,
                     )
                 })?;
@@ -295,12 +327,48 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                self.fallback_cache.clear();
             }
             font_id = select_font(self, font);
         };
         let font_id = font_id?;
         self.font_to_font_id.insert(font.clone(), font_id);
         Some(font_id)
+    }
+
+    fn font_id_for_face(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_face: &IDWriteFontFace3,
+    ) -> windows::core::Result<FontId> {
+        let font_face_key = font_face.cast::<IUnknown>()?.as_raw().addr();
+        if let Some(&font_id) = self.font_info_cache.get(&font_face_key) {
+            return Ok(font_id);
+        }
+        if let Ok(face5) = font_face.cast::<IDWriteFontFace5>() {
+            for (index, info) in self.fonts.iter().enumerate() {
+                if unsafe { face5.Equals(&info.font_face) }.as_bool() {
+                    return Ok(FontId(index));
+                }
+            }
+        }
+        let family_name = unsafe { font_face.GetFamilyNames() }
+            .ok()
+            .and_then(|names| get_name(names, &components.locale).ok())
+            .unwrap_or_default();
+        let features =
+            unsafe { Self::generate_font_features(&components.factory, &FontFeatures::default()) }
+                .map_err(|_| Error::new(DWRITE_E_NOFONT, "Failed to create typography"))?;
+        let font_id = FontId(self.fonts.len());
+        self.fonts.push(FontInfo {
+            font_family_h: HSTRING::from(family_name),
+            font_face: font_face.clone(),
+            features,
+            fallbacks: None,
+            font_collection: self.system_font_collection.clone(),
+        });
+        self.font_info_cache.insert(font_face_key, font_id);
+        Ok(font_id)
     }
 
     fn add_fonts(
@@ -337,6 +405,8 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        self.font_to_font_id.clear();
+        self.fallback_cache.clear();
 
         Ok(())
     }
@@ -344,6 +414,7 @@ impl DirectWriteState {
     fn generate_font_fallbacks(
         fallbacks: &FontFallbacks,
         factory: &IDWriteFactory5,
+        custom_font_collection: &IDWriteFontCollection1,
         system_font_collection: &IDWriteFontCollection1,
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
@@ -352,22 +423,30 @@ impl DirectWriteState {
         }
         unsafe {
             let builder = factory.CreateFontFallbackBuilder()?;
-            let font_set = &system_font_collection.GetFontSet()?;
+            let custom_font_set = custom_font_collection.GetFontSet()?;
+            let system_font_set = system_font_collection.GetFontSet()?;
+            let custom_collection_base: IDWriteFontCollection = custom_font_collection.cast()?;
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &family_name,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
-                else {
-                    continue;
-                };
-                let Ok(font_face) = fonts.GetFontFaceReference(0) else {
+                let found = [
+                    (&custom_font_set, Some(&custom_collection_base)),
+                    (&system_font_set, None),
+                ]
+                .into_iter()
+                .find_map(|(font_set, collection)| {
+                    let fonts = font_set
+                        .GetMatchingFonts(
+                            &family_name,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                        )
+                        .log_err()?;
+                    let font_face = fonts.GetFontFaceReference(0).ok()?;
+                    Some((font_face, collection))
+                });
+                let Some((font_face, collection)) = found else {
                     continue;
                 };
                 let font = font_face.CreateFontFace()?;
@@ -387,7 +466,7 @@ impl DirectWriteState {
                 builder.AddMapping(
                     &unicode_ranges,
                     &[family_name.as_ptr()],
-                    None,
+                    collection,
                     None,
                     None,
                     1.0,
@@ -412,13 +491,13 @@ impl DirectWriteState {
         &Font {
             ref family,
             ref features,
-            ref fallbacks,
+            fallbacks: _,
             weight,
             style,
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
-        system_font_collection: &IDWriteFontCollection1,
+        fallbacks: Option<IDWriteFontFallback>,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
@@ -446,16 +525,11 @@ impl DirectWriteState {
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-                        .log_err()
-                        .flatten()
-                });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
                     font_face,
                     features: direct_write_features,
-                    fallbacks,
+                    fallbacks: fallbacks.clone(),
                     font_collection: collection.clone(),
                 };
                 Some(font_info)
@@ -1276,22 +1350,13 @@ fn apply_alpha_correction(alpha: f32, brightness: f32, gamma_ratios: [f32; 4]) -
 struct TextRendererWrapper(IDWriteTextRenderer);
 
 impl TextRendererWrapper {
-    fn new(locale_str: HSTRING) -> Self {
-        let inner = TextRenderer::new(locale_str);
-        TextRendererWrapper(inner.into())
+    fn new() -> Self {
+        TextRendererWrapper(TextRenderer.into())
     }
 }
 
 #[implement(IDWriteTextRenderer)]
-struct TextRenderer {
-    locale: HSTRING,
-}
-
-impl TextRenderer {
-    fn new(locale: HSTRING) -> Self {
-        TextRenderer { locale }
-    }
-}
+struct TextRenderer;
 
 struct RendererContext<'t, 'a, 'b> {
     text_system: &'t mut DirectWriteState,
@@ -1417,33 +1482,9 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             ));
         };
 
-        let font_face_key = font_face.cast::<IUnknown>().unwrap().as_raw().addr();
         let font_id = context
             .text_system
-            .font_info_cache
-            .get(&font_face_key)
-            .copied()
-            // in some circumstances, we might be getting served a FontFace that we did not create ourselves
-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+            .font_id_for_face(context.components, font_face)?;
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1718,21 +1759,23 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
     }
 }
 
-fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value.0 {
-        0 => FontStyle::Normal,
-        1 => FontStyle::Italic,
-        2 => FontStyle::Oblique,
-        _ => unreachable!(),
-    }
-}
-
 fn font_weight_to_dwrite(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     DWRITE_FONT_WEIGHT(weight.0 as i32)
 }
 
-fn font_weight_from_dwrite(value: DWRITE_FONT_WEIGHT) -> FontWeight {
-    FontWeight(value.0 as f32)
+fn merge_fallbacks(
+    explicit: Option<&FontFallbacks>,
+    defaults: Option<&FontFallbacks>,
+) -> Option<FontFallbacks> {
+    let mut merged = Vec::new();
+    for list in [explicit, defaults].into_iter().flatten() {
+        for family in list.fallback_list() {
+            if !merged.iter().any(|existing| existing == family) {
+                merged.push(family.clone());
+            }
+        }
+    }
+    (!merged.is_empty()).then(|| FontFallbacks::from_fonts(merged))
 }
 
 fn get_font_names_from_collection(
@@ -1757,20 +1800,6 @@ fn get_font_names_from_collection(
 
         result
     }
-}
-
-fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
-    let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
-    let family_name = get_name(localized_family_name, locale).log_err()?;
-    let weight = unsafe { font_face.GetWeight() };
-    let style = unsafe { font_face.GetStyle() };
-    Some(Font {
-        family: family_name.into(),
-        features: FontFeatures::default(),
-        weight: font_weight_from_dwrite(weight),
-        style: font_style_from_dwrite(style),
-        fallbacks: None,
-    })
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
@@ -2507,5 +2536,168 @@ mod tests {
         converter.reset("é");
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    fn rename_ttf_family(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+        assert!(to.len() <= from.len() && from.is_ascii() && to.is_ascii());
+        let mut data = bytes.to_vec();
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let mut name_table = None;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &data[rec..rec + 4] == b"name" {
+                let offset =
+                    u32::from_be_bytes(data[rec + 8..rec + 12].try_into().unwrap()) as usize;
+                let length =
+                    u32::from_be_bytes(data[rec + 12..rec + 16].try_into().unwrap()) as usize;
+                name_table = Some((rec, offset, length));
+                break;
+            }
+        }
+        let (rec, base, length) = name_table.expect("name table");
+        let count = u16::from_be_bytes([data[base + 2], data[base + 3]]) as usize;
+        let storage = base + u16::from_be_bytes([data[base + 4], data[base + 5]]) as usize;
+        let from_u16: Vec<u8> = from.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let to_u16: Vec<u8> = to.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for i in 0..count {
+            let entry = base + 6 + i * 12;
+            let platform = u16::from_be_bytes([data[entry], data[entry + 1]]);
+            let name_id = u16::from_be_bytes([data[entry + 6], data[entry + 7]]);
+            let str_len = u16::from_be_bytes([data[entry + 8], data[entry + 9]]) as usize;
+            let str_off = u16::from_be_bytes([data[entry + 10], data[entry + 11]]) as usize;
+            if !matches!(name_id, 1 | 4) {
+                continue;
+            }
+            let pos = storage + str_off;
+            if platform == 1
+                && str_len == from.len()
+                && &data[pos..pos + str_len] == from.as_bytes()
+            {
+                data[pos..pos + to.len()].copy_from_slice(to.as_bytes());
+                data[entry + 8..entry + 10].copy_from_slice(&(to.len() as u16).to_be_bytes());
+            } else if platform == 3
+                && str_len == from_u16.len()
+                && &data[pos..pos + str_len] == from_u16.as_slice()
+            {
+                data[pos..pos + to_u16.len()].copy_from_slice(&to_u16);
+                data[entry + 8..entry + 10].copy_from_slice(&(to_u16.len() as u16).to_be_bytes());
+            }
+        }
+        let sum = data[base..base + length]
+            .chunks(4)
+            .fold(0u32, |acc, chunk| {
+                let mut buf = [0u8; 4];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                acc.wrapping_add(u32::from_be_bytes(buf))
+            });
+        data[rec + 4..rec + 8].copy_from_slice(&sum.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn duplicate_family_fallback_keeps_shaping_font_face_and_reuses_ids() -> Result<()> {
+        let hebrew_ttf = include_bytes!("../../gpui-0.3.0/test_fonts/GpuiTestHebrew.ttf");
+        let fake_tahoma = rename_ttf_family(hebrew_ttf, "GpuiTestHebrew", "Tahoma");
+
+        let platform = Arc::new(DirectWriteTextSystem::new()?);
+        platform.add_fonts(vec![std::borrow::Cow::Owned(fake_tahoma)])?;
+
+        let custom_tahoma_id = platform.font_id(&Font {
+            family: "Tahoma".into(),
+            ..Default::default()
+        })?;
+        let text = "เสียง";
+        let layout = platform.layout_line(
+            text,
+            px(16.0),
+            &[FontRun {
+                font_id: custom_tahoma_id,
+                len: text.len(),
+            }],
+        );
+        assert!(!layout.runs.is_empty());
+        let state = platform.state.read();
+        let custom_glyph_count =
+            unsafe { state.fonts[custom_tahoma_id.0].font_face.GetGlyphCount() };
+        assert_eq!(custom_glyph_count, 2);
+
+        for run in &layout.runs {
+            assert_ne!(
+                run.font_id, custom_tahoma_id,
+                "Thai fallback run must not be mapped onto the 2-glyph custom Tahoma face"
+            );
+            let run_glyph_count = unsafe { state.fonts[run.font_id.0].font_face.GetGlyphCount() };
+            for glyph in &run.glyphs {
+                assert_ne!(glyph.id.0, 0, "expected real Thai glyph id");
+                assert!(
+                    glyph.id.0 < u32::from(run_glyph_count),
+                    "glyph {} exceeds face glyph count {}",
+                    glyph.id.0,
+                    run_glyph_count
+                );
+            }
+        }
+        let fonts_after_first = state.fonts.len();
+        drop(state);
+
+        // Repeated layouts of the same fallback face must not grow `self.fonts`.
+        for _ in 0..5 {
+            let repeated = platform.layout_line(
+                text,
+                px(16.0),
+                &[FontRun {
+                    font_id: custom_tahoma_id,
+                    len: text.len(),
+                }],
+            );
+            assert_eq!(repeated.runs[0].font_id, layout.runs[0].font_id);
+        }
+        assert_eq!(platform.state.read().fonts.len(), fonts_after_first);
+        Ok(())
+    }
+
+    #[test]
+    fn default_fallbacks_resolve_custom_collection_fonts() -> Result<()> {
+        let hebrew_ttf = include_bytes!("../../gpui-0.3.0/test_fonts/GpuiTestHebrew.ttf");
+        let platform = Arc::new(DirectWriteTextSystem::new()?);
+        let text_system = TextSystem::new(platform.clone());
+
+        // Resolve before `add_fonts` and `set_default_fallbacks` to verify cache invalidation.
+        // Consolas lacks Hebrew, so `\u{05d0}` must consult the fallback chain.
+        let primary = Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        };
+        let _before_id = text_system.resolve_font(&primary);
+
+        text_system.add_fonts(vec![std::borrow::Cow::Borrowed(hebrew_ttf)])?;
+        text_system.set_default_fallbacks(Some(gpui::FontFallbacks::from_fonts(vec![
+            "GpuiTestHebrew".into(),
+        ])));
+
+        let after_id = text_system.resolve_font(&primary);
+        let text = "a\u{05d0}";
+        let layout = platform.layout_line(
+            text,
+            px(16.0),
+            &[FontRun {
+                font_id: after_id,
+                len: text.len(),
+            }],
+        );
+        let hebrew_run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|g| g.index == 1))
+            .ok_or_else(|| anyhow::anyhow!("missing Hebrew run"))?;
+        let state = platform.state.read();
+        let family = unsafe {
+            state.fonts[hebrew_run.font_id.0]
+                .font_face
+                .GetFamilyNames()?
+        };
+        let family_name = super::get_name(family, &platform.components.locale)?;
+        assert_eq!(family_name, "GpuiTestHebrew");
+        Ok(())
     }
 }

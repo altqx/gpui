@@ -4,6 +4,12 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.25
+
+- Windows: rasterize every DirectWrite glyph run with the exact `IDWriteFontFace3` DirectWrite shaped it with instead of re-resolving by family name and weight or caching unpinned COM pointer addresses in `font_info_cache`. Fixes missing/tofu glyphs when a fallback face shares `(family, weight, style)` with another face or reuses a freed COM address.
+- Windows: `generate_font_fallbacks` searches `custom_font_collection` (fonts registered with `add_fonts`) before `system_font_collection`, and `add_fonts` invalidates `font_to_font_id` and cached fallback chains.
+- New `TextSystem::set_default_fallbacks` (and `PlatformTextSystem::set_default_fallbacks`) on Windows and Linux: appends application-wide fallback families after each font's own fallbacks and before OS fallbacks, and invalidates cached font lookups and line layouts. Linux `CosmicTextSystem` also falls back for ASCII when a script-only primary font lacks it and resolves variable fallback faces at the shaped glyph weight.
+
 ### v0.3.0-hikari.24
 
 - Windows: a maximized floating window ends above the taskbar. Windows maximizes such windows over the whole monitor, so their lowest part, often the buttons, lay under the taskbar.

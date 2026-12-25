@@ -1723,6 +1723,9 @@ pub trait PlatformDispatcher: Send + Sync {
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
+    /// Sets application-wide fallback families appended after each font's own fallbacks
+    /// and before OS system fallbacks.
+    fn set_default_fallbacks(&self, _fallbacks: Option<crate::FontFallbacks>) {}
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
     /// Rounds every shaped glyph advance and horizontal offset to a whole pixel in later

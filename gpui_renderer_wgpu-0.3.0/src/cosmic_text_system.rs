@@ -59,6 +59,7 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     /// A variable face drawn at a weight other than its default, keyed by the face's `FontId`.
     weight_instances: FxHashMap<(FontId, u16), FontId>,
+    default_fallbacks: Option<FontFallbacks>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
     layouts_since_shape_cache_trim: u32,
@@ -154,6 +155,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             weight_instances: FxHashMap::default(),
+            default_fallbacks: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
             layouts_since_shape_cache_trim: 0,
@@ -178,6 +180,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             weight_instances: FxHashMap::default(),
+            default_fallbacks: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
             layouts_since_shape_cache_trim: 0,
@@ -195,6 +198,13 @@ fn round_half_up(value: f32) -> f32 {
 impl PlatformTextSystem for CosmicTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.0.write().add_fonts(fonts)
+    }
+
+    fn set_default_fallbacks(&self, fallbacks: Option<FontFallbacks>) {
+        let mut state = self.0.write();
+        state.default_fallbacks = fallbacks;
+        state.font_ids_by_family_cache.clear();
+        state.font_system.shape_run_cache = Default::default();
     }
 
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
@@ -221,21 +231,23 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let mut state = self.0.write();
+        let effective_fallbacks =
+            merge_fallbacks(font.fallbacks.as_ref(), state.default_fallbacks.as_ref());
         let key = FontKey::new(
             font.family.clone(),
             font.features.clone(),
-            font.fallbacks.clone(),
+            effective_fallbacks.clone(),
         );
         let candidates = if let Some(font_ids) = state.font_ids_by_family_cache.get(&key) {
             font_ids.as_slice()
         } else {
             let font_ids =
-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+                state.load_family(&font.family, &font.features, effective_fallbacks.as_ref())?;
             #[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
             let font_ids = if font_ids.is_empty()
                 && let Some(matched) = crate::fontconfig_fallback::matched_family(&font.family)
             {
-                state.load_family(&matched, &font.features, font.fallbacks.as_ref())?
+                state.load_family(&matched, &font.features, effective_fallbacks.as_ref())?
             } else {
                 font_ids
             };
@@ -962,7 +974,8 @@ impl CosmicTextSystemState {
         for glyph in glyphs_in_visual_order {
             let requested_font_id = FontId(glyph.metadata & !RIGHT_TO_LEFT);
             let mut font_id = Some(requested_font_id);
-            if self.loaded_font(requested_font_id).font.id() != glyph.font_id {
+            let requested = self.loaded_font(requested_font_id);
+            if requested.font.id() != glyph.font_id || requested.weight != glyph.font_weight {
                 font_id = match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => Some(resolved_id),
                     Err(error) => {
@@ -1343,7 +1356,7 @@ fn pick_covering_slot(
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
 ) -> Option<usize> {
-    if (ch as u32) <= 0x7F {
+    if ch.is_ascii_control() {
         return None;
     }
     if covers(primary, ch) {
@@ -1363,6 +1376,21 @@ fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
     loaded_fonts
         .get(id.0)
         .is_some_and(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+}
+
+fn merge_fallbacks(
+    explicit: Option<&FontFallbacks>,
+    defaults: Option<&FontFallbacks>,
+) -> Option<FontFallbacks> {
+    let mut merged = Vec::new();
+    for list in [explicit, defaults].into_iter().flatten() {
+        for family in list.fallback_list() {
+            if !merged.iter().any(|existing| existing == family) {
+                merged.push(family.clone());
+            }
+        }
+    }
+    (!merged.is_empty()).then(|| FontFallbacks::from_fonts(merged))
 }
 
 fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
@@ -1606,6 +1634,99 @@ mod tests {
                 "{name}: {hebrew:?} vs {latin:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn default_fallbacks_apply_to_resolved_fonts_including_script_only_families() -> Result<()> {
+        let platform_text_system =
+            Arc::new(CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"));
+        let text_system = gpui::TextSystem::new(platform_text_system.clone());
+        text_system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestHebrew.ttf")),
+        ])?;
+
+        let ibm_id = text_system.resolve_font(&gpui::font("IBM Plex Sans"));
+        let lilex_id = text_system.resolve_font(&gpui::font("Lilex"));
+        let text = "\u{05d0}a";
+
+        for (fallback_name, expected_latin_id) in [("Lilex", lilex_id), ("IBM Plex Sans", ibm_id)] {
+            text_system.set_default_fallbacks(Some(gpui::FontFallbacks::from_fonts(vec![
+                fallback_name.into(),
+            ])));
+            let hebrew_id = text_system.resolve_font(&gpui::font("GpuiTestHebrew"));
+            let layout = platform_text_system.layout_line(
+                text,
+                gpui::px(16.0),
+                &[FontRun {
+                    font_id: hebrew_id,
+                    len: text.len(),
+                }],
+            );
+            let glyphs: Vec<_> = layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)))
+                .sorted_by_key(|(_, glyph)| glyph.index)
+                .collect();
+            assert_eq!(glyphs.len(), 2);
+            assert!(glyphs.iter().all(|(_, glyph)| glyph.id != GlyphId(0)));
+            assert_eq!(glyphs[0].0, hebrew_id);
+            assert_eq!(
+                platform_text_system
+                    .0
+                    .read()
+                    .loaded_font(glyphs[1].0)
+                    .font
+                    .id(),
+                platform_text_system
+                    .0
+                    .read()
+                    .loaded_font(expected_latin_id)
+                    .font
+                    .id(),
+                "expected Latin fallback to {fallback_name}"
+            );
+        }
+
+        // Explicit per-font fallbacks take precedence over default fallbacks.
+        text_system.set_default_fallbacks(Some(gpui::FontFallbacks::from_fonts(vec![
+            "IBM Plex Sans".into(),
+        ])));
+        let explicit_hebrew = gpui::Font {
+            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..gpui::font("GpuiTestHebrew")
+        };
+        let explicit_id = text_system.resolve_font(&explicit_hebrew);
+        let layout = platform_text_system.layout_line(
+            text,
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: explicit_id,
+                len: text.len(),
+            }],
+        );
+        let latin_run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|g| g.index == "\u{05d0}".len()))
+            .context("missing Latin run")?;
+        assert_eq!(
+            platform_text_system
+                .0
+                .read()
+                .loaded_font(latin_run.font_id)
+                .font
+                .id(),
+            platform_text_system
+                .0
+                .read()
+                .loaded_font(lilex_id)
+                .font
+                .id(),
+        );
         Ok(())
     }
 
@@ -2092,7 +2213,11 @@ mod tests {
             }
         }
         for (line, expected) in lines.iter().zip(&expected) {
-            assert_eq!(&format!("{:?}", layout_text(&warm, line)?), expected, "{line}");
+            assert_eq!(
+                &format!("{:?}", layout_text(&warm, line)?),
+                expected,
+                "{line}"
+            );
         }
         Ok(())
     }
@@ -2139,7 +2264,10 @@ mod tests {
 
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
 
-        assert!(!has_missing_glyph(&layout_text(&text_system, "a\u{2500}b")?));
+        assert!(!has_missing_glyph(&layout_text(
+            &text_system,
+            "a\u{2500}b"
+        )?));
         Ok(())
     }
 
