@@ -748,18 +748,6 @@ impl D3D11Renderer {
             self.pipelines
                 .path_paints
                 .write(&devices.device, &devices.device_context, &paints)?;
-            let buffers = [
-                self.pipelines.path_curves.view.clone(),
-                self.pipelines.path_paints.view.clone(),
-            ];
-            unsafe {
-                devices
-                    .device_context
-                    .VSSetShaderResources(2, Some(&buffers));
-                devices
-                    .device_context
-                    .PSSetShaderResources(2, Some(&buffers));
-            }
         }
 
         if !scene.underlines.is_empty() {
@@ -834,6 +822,18 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
+        let buffers = [
+            self.pipelines.path_curves.view.clone(),
+            self.pipelines.path_paints.view.clone(),
+        ];
+        unsafe {
+            devices
+                .device_context
+                .VSSetShaderResources(2, Some(&buffers));
+            devices
+                .device_context
+                .PSSetShaderResources(2, Some(&buffers));
+        }
         self.pipelines.path_tile_pipeline.draw_range(
             &devices.device_context,
             self.globals
@@ -2297,5 +2297,207 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::D3D11Session;
+    use gpui::{ContentMask, PathBuilder, VideoFrameData, point, px, red, size};
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        },
+        core::w,
+    };
+
+    struct TestHwnd(HWND);
+
+    impl TestHwnd {
+        fn new(width: i32, height: i32) -> Result<Self> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("gpui-d3d11-test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn paths_painted_after_video_frame_remain_visible() -> Result<()> {
+        let width = 128u32;
+        let height = 128u32;
+        let hwnd = TestHwnd::new(width as i32, height as i32)?;
+        let session = D3D11Session::new(true)?;
+        let mut renderer = session.create_renderer(
+            hwnd.0,
+            FontRenderingParams {
+                gamma_ratios: [1.0; 4],
+                grayscale_enhanced_contrast: 1.0,
+                subpixel_enhanced_contrast: 1.0,
+                is_bgr: false,
+            },
+        )?;
+        renderer.resize(size(
+            DevicePixels(width as i32),
+            DevicePixels(height as i32),
+        ));
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
+        };
+        let mask_scaled = ContentMask { bounds };
+        let mask_px = ContentMask {
+            bounds: Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(width as f32), px(height as f32)),
+            },
+        };
+
+        let y_plane = VideoPlane {
+            bytes: vec![16u8; (width * height) as usize],
+            stride: width,
+        };
+        let chroma_w = width / 2;
+        let chroma_h = height / 2;
+        let u_plane = VideoPlane {
+            bytes: vec![128u8; (chroma_w * chroma_h) as usize],
+            stride: chroma_w,
+        };
+        let v_plane = VideoPlane {
+            bytes: vec![128u8; (chroma_w * chroma_h) as usize],
+            stride: chroma_w,
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintVideoFrame {
+            order: 0,
+            surface_id: VideoSurfaceId(1),
+            bounds,
+            content_mask: mask_scaled,
+            frame: Arc::new(VideoFrameData {
+                generation: 1,
+                width,
+                height,
+                format: VideoPixelFormat::Yuv420p8,
+                color_matrix: VideoColorMatrix::Bt709,
+                color_range: VideoColorRange::Limited,
+                planes: [Some(y_plane), Some(u_plane), Some(v_plane)],
+                upload: None,
+                dirty_rect: None,
+            }),
+        });
+
+        let mut stroke = PathBuilder::stroke(px(1.5));
+        stroke.move_to(point(px(16.0), px(64.0)));
+        stroke.line_to(point(px(112.0), px(64.0)));
+        stroke.move_to(point(px(64.0), px(16.0)));
+        stroke.line_to(point(px(64.0), px(112.0)));
+        scene.insert_primitive(PaintedPath::new(
+            stroke.build()?,
+            1.0,
+            mask_px,
+            red().into(),
+        ));
+
+        let mut diagonal = PathBuilder::stroke(px(4.0));
+        diagonal.move_to(point(px(24.0), px(24.0)));
+        diagonal.line_to(point(px(104.0), px(104.0)));
+        scene.insert_primitive(PaintedPath::new(
+            diagonal.build()?,
+            1.0,
+            mask_px,
+            red().into(),
+        ));
+
+        let mut circle = PathBuilder::fill();
+        let (cx, cy, r) = (64.0_f32, 64.0_f32, 14.0_f32);
+        let k = r * 0.552_284_8;
+        circle.move_to(point(px(cx + r), px(cy)));
+        circle.cubic_bezier_to(
+            point(px(cx), px(cy + r)),
+            point(px(cx + r), px(cy + k)),
+            point(px(cx + k), px(cy + r)),
+        );
+        circle.cubic_bezier_to(
+            point(px(cx - r), px(cy)),
+            point(px(cx - k), px(cy + r)),
+            point(px(cx - r), px(cy + k)),
+        );
+        circle.cubic_bezier_to(
+            point(px(cx), px(cy - r)),
+            point(px(cx - r), px(cy - k)),
+            point(px(cx - k), px(cy - r)),
+        );
+        circle.cubic_bezier_to(
+            point(px(cx + r), px(cy)),
+            point(px(cx + k), px(cy - r)),
+            point(px(cx + r), px(cy - k)),
+        );
+        circle.close();
+        scene.insert_primitive(PaintedPath::new(
+            circle.build()?,
+            1.0,
+            mask_px,
+            red().into(),
+        ));
+        scene.finish();
+
+        let batches: Vec<_> = scene.batches().collect();
+        assert!(
+            matches!(
+                batches.as_slice(),
+                [PrimitiveBatch::VideoFrames(_), PrimitiveBatch::Paths(_)]
+            ),
+            "expected VideoFrames batch followed by Paths batch, got {batches:?}"
+        );
+
+        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+        let bg = image.get_pixel(8, 8).0;
+        assert!(
+            bg[0] < 32 && bg[1] < 32 && bg[2] < 32,
+            "expected dark video frame at (8, 8), got {bg:?}"
+        );
+
+        let is_red = |px: [u8; 4]| px[0] > 180 && px[1] < 80 && px[2] < 80;
+        let red_pixels = image.pixels().filter(|px| is_red(px.0)).count();
+        for (x, y) in [
+            (32, 64),
+            (96, 64),
+            (64, 32),
+            (64, 96),
+            (40, 40),
+            (88, 88),
+            (64, 64),
+        ] {
+            let px = image.get_pixel(x, y).0;
+            assert!(
+                is_red(px),
+                "expected red path pixel at ({x}, {y}) over video frame, got {px:?} (total red pixels: {red_pixels})"
+            );
+        }
+        Ok(())
     }
 }

@@ -4,6 +4,10 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.26
+
+- Windows D3D11: bind `path_curves` and `path_paints` (`t2` and `t3`) inside `draw_paths` instead of once in `upload_scene_buffers`. `draw_video_frames` binds and then unbinds pixel-shader slots `t0`–`t2`, which cleared `path_curves` (`PS t2`) and made stroked/curved paths painted after a video frame invisible.
+
 ### v0.3.0-hikari.25
 
 - Windows: rasterize every DirectWrite glyph run with the exact `IDWriteFontFace3` DirectWrite shaped it with instead of re-resolving by family name and weight or caching unpinned COM pointer addresses in `font_info_cache`. Fixes missing/tofu glyphs when a fallback face shares `(family, weight, style)` with another face or reuses a freed COM address.
