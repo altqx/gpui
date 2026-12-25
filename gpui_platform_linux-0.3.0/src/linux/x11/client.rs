@@ -79,6 +79,9 @@ pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
 /// terminology is both archaic and unclear.
 pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
+/// Input that keeps arriving faster than it is handled gives way to drawing after this time.
+const LONGEST_INPUT_BEFORE_DRAWING: Duration = Duration::from_millis(4);
+
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
@@ -716,6 +719,7 @@ impl X11Client {
         xcb_connection: &XCBConnection,
     ) -> Result<(), EventHandlerError> {
         let root = xcb_connection.setup().roots[self.0.borrow().x_root_index].root;
+        let started = Instant::now();
         loop {
             let mut displays_changed = false;
             let mut events = Vec::new();
@@ -785,7 +789,12 @@ impl X11Client {
                                 if let Some(release_event) = last_key_release.take() {
                                     events.push(release_event);
                                 }
-                                events.push(event);
+                                match events.last_mut() {
+                                    Some(waiting) if replaces_waiting_move(waiting, &event) => {
+                                        *waiting = event;
+                                    }
+                                    _ => events.push(event),
+                                }
                             }
                         }
                     }
@@ -888,6 +897,12 @@ impl X11Client {
             if displays_changed {
                 let common = self.0.borrow().common.clone();
                 LinuxCommon::report_displays_changed(&common);
+            }
+
+            if started.elapsed() > LONGEST_INPUT_BEFORE_DRAWING {
+                // What is left in xcb's queue doesn't wake the loop.
+                self.0.borrow().early_frame_ping.ping();
+                break;
             }
         }
         Ok(())
@@ -3050,6 +3065,39 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+/// Whether only the position of the later of two mouse moves in a row matters.
+fn replaces_waiting_move(waiting: &Event, next: &Event) -> bool {
+    let (Event::XinputMotion(waiting), Event::XinputMotion(next)) = (waiting, next) else {
+        return false;
+    };
+    let only_position = |mask: &[u32]| {
+        mask.iter().enumerate().all(|(word, bits)| {
+            if word == 0 {
+                bits & !3 == 0
+            } else {
+                *bits == 0
+            }
+        })
+    };
+    waiting.event == next.event
+        && waiting.sourceid == next.sourceid
+        && waiting.button_mask == next.button_mask
+        && (
+            waiting.mods.base,
+            waiting.mods.latched,
+            waiting.mods.locked,
+            waiting.mods.effective,
+        ) == (
+            next.mods.base,
+            next.mods.latched,
+            next.mods.locked,
+            next.mods.effective,
+        )
+        && next.valuator_mask.first().is_some_and(|bits| bits & 3 != 0)
+        && only_position(&waiting.valuator_mask)
+        && only_position(&next.valuator_mask)
+}
+
 fn next_refresh_instant(
     mut instant: Instant,
     now: Instant,
@@ -3088,6 +3136,40 @@ mod tests {
         assert!(!counts(Mode::NORMAL, Detail::POINTER));
         assert!(!counts(Mode::GRAB, Detail::NONLINEAR));
         assert!(!counts(Mode::UNGRAB, Detail::NONLINEAR));
+    }
+
+    #[test]
+    fn a_waiting_mouse_move_gives_way_only_to_the_same_kind_of_move() {
+        let moved = |change: fn(&mut xinput::MotionEvent)| {
+            let mut event = xinput::MotionEvent {
+                event: 1,
+                sourceid: 2,
+                button_mask: vec![2],
+                valuator_mask: vec![3],
+                ..Default::default()
+            };
+            change(&mut event);
+            Event::XinputMotion(event)
+        };
+        let first = moved(|_| {});
+        assert!(replaces_waiting_move(&first, &moved(|e| e.event_x = 5)));
+        assert!(replaces_waiting_move(
+            &first,
+            &moved(|e| e.valuator_mask = vec![1])
+        ));
+        for other in [
+            moved(|e| e.event = 9),
+            moved(|e| e.sourceid = 9),
+            moved(|e| e.button_mask = vec![0]),
+            moved(|e| e.mods.effective = 1),
+            moved(|e| e.valuator_mask = vec![0b1011]),
+            moved(|e| e.valuator_mask = vec![3, 1]),
+            moved(|e| e.valuator_mask = vec![0]),
+        ] {
+            assert!(!replaces_waiting_move(&first, &other));
+        }
+        let scrolled = moved(|e| e.valuator_mask = vec![0b1011]);
+        assert!(!replaces_waiting_move(&scrolled, &first));
     }
 
     #[test]
