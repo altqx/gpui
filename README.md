@@ -4,6 +4,18 @@ Patched gpui 0.3.0 for HikariSub: GPU YUV video primitive; offered upstream at h
 
 ## Release notes
 
+### v0.3.0-hikari.28
+
+- Fixes the bugs found in a full code audit of this fork, in every crate it carries. [#3](https://github.com/altqx/gpui/pull/3) lists them all.
+- Cached views: a reused view keeps its window control hitboxes, so a cached title bar still drags the window on Windows.
+- Windows: wrapped right-to-left text uses the same paragraph direction as DirectWrite, so rows, clicks and the caret line up.
+- Linux X11: a paste takes the text and the image when the clipboard holds both.
+- Removes unused and duplicated code from our own patches.
+
+### v0.3.0-hikari.27
+
+- Cached views draw again when an entity they read notifies, when the rem size changes or when the system appearance changes.
+
 ### v0.3.0-hikari.26
 
 - Windows D3D11: bind `path_curves` and `path_paints` (`t2` and `t3`) inside `draw_paths` instead of once in `upload_scene_buffers`. `draw_video_frames` binds and then unbinds pixel-shader slots `t0`–`t2`, which cleared `path_curves` (`PS t2`) and made stroked/curved paths painted after a video frame invisible.
