@@ -1162,42 +1162,32 @@ impl Clipboard {
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
-
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
-        format_atoms.extend_from_slice(text_format_atoms);
-        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-
-        let result = self.inner.read(&format_atoms, selection)?;
-
-        log::trace!(
-            "read clipboard as format {:?}",
-            self.inner.atom_name(result.format)
-        );
-
-        for (format_atom, image_format) in image_entries {
-            if result.format == format_atom {
-                let bytes = result.bytes;
-                let id = hash(&bytes);
-                return Ok(ClipboardItem::new_image(&Image {
-                    id,
-                    format: image_format,
-                    bytes,
-                }));
-            }
+        let text = self.get_text(selection);
+        if matches!(text, Err(Error::NoAnswer)) {
+            return text;
         }
+        match (text, self.get_image(selection)) {
+            (Ok(mut item), Ok(image)) => {
+                item.entries.extend(image.entries);
+                Ok(item)
+            }
+            (Ok(item), Err(_)) | (Err(_), Ok(item)) => Ok(item),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
 
+    fn get_text(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let result = self.inner.read(
+            &[
+                self.inner.atoms.UTF8_STRING,
+                self.inner.atoms.UTF8_MIME_0,
+                self.inner.atoms.UTF8_MIME_1,
+                self.inner.atoms.STRING,
+                self.inner.atoms.TEXT,
+                self.inner.atoms.TEXT_MIME_UNKNOWN,
+            ],
+            selection,
+        )?;
         let text = if result.format == self.inner.atoms.STRING {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
@@ -1206,6 +1196,22 @@ impl Clipboard {
             String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
         };
         Ok(ClipboardItem::new_string(text))
+    }
+
+    fn get_image(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let (atoms, formats): (Vec<_>, Vec<_>) = ImageFormat::iter()
+            .map(|format| (self.image_format_atom(format), format))
+            .unzip();
+        let ClipboardData { bytes, format } = self.inner.read(&atoms, selection)?;
+        let index = atoms
+            .iter()
+            .position(|atom| *atom == format)
+            .ok_or(Error::ConversionFailure)?;
+        Ok(ClipboardItem::new_image(&Image {
+            id: hash(&bytes),
+            format: formats[index],
+            bytes,
+        }))
     }
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {

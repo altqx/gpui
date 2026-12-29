@@ -55,13 +55,19 @@ fn cells<'a>(table: &Node<'a>) -> impl Iterator<Item = (Node<'a>, (i32, i32))> {
         .filter_map(|cell| position(&cell).map(|position| (cell, position)))
 }
 
-fn children_without_rows<'a>(table: &Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    table.filtered_children(|child| match filter(child) {
-        FilterResult::Include if matches!(child.role(), Role::Row | Role::RowGroup) => {
-            FilterResult::ExcludeNode
-        }
-        result => result,
-    })
+fn indexed_children<'a>(table: &Node<'a>) -> Vec<Node<'a>> {
+    let children: Vec<_> = table.filtered_children(filter).collect();
+    if children.iter().any(|child| position(child).is_some()) {
+        return children;
+    }
+    table
+        .filtered_children(|child| match filter(child) {
+            FilterResult::Include if matches!(child.role(), Role::Row | Role::RowGroup) => {
+                FilterResult::ExcludeNode
+            }
+            result => result,
+        })
+        .collect()
 }
 
 fn column_header<'a>(table: &Node<'a>, column: i32) -> Option<Node<'a>> {
@@ -122,13 +128,13 @@ impl PlatformNode {
         })
     }
 
-    /// The child of this table at `index`, if that child is a cell. Cells inside
-    /// of rows count as children of the table, and their rows don't.
+    /// The child of this table at `index`, if that child is a cell. In a table whose
+    /// cells are all inside of rows, those cells are counted instead of the rows.
     pub fn cell_at_index(&self, index: i32) -> Result<Option<NodeId>> {
         self.resolve_table(|table| {
             Ok(usize::try_from(index)
                 .ok()
-                .and_then(|index| children_without_rows(&table).nth(index))
+                .and_then(|index| indexed_children(&table).into_iter().nth(index))
                 .filter(|child| position(child).is_some())
                 .map(|cell| cell.id()))
         })
@@ -136,8 +142,9 @@ impl PlatformNode {
 
     pub fn index_at(&self, row: i32, column: i32) -> Result<Option<i32>> {
         self.resolve_table(|table| {
-            Ok(children_without_rows(&table)
-                .position(|child| position(&child) == Some((row, column)))
+            Ok(indexed_children(&table)
+                .iter()
+                .position(|child| position(child) == Some((row, column)))
                 .map(to_i32))
         })
     }
@@ -215,11 +222,33 @@ mod tests {
         node
     }
 
-    #[test]
-    fn a_table_with_only_some_of_its_rows_answers_for_those() -> crate::Result<()> {
+    fn table(children: Vec<Node>, nested: Vec<(LocalNodeId, Node)>) -> Adapter {
         let mut table = Node::new(Role::Table);
         table.set_row_count(500);
         table.set_column_count(2);
+        let ids = (1..).map(LocalNodeId).take(children.len());
+        table.set_children(ids.clone().collect::<Vec<_>>());
+        let mut nodes: Vec<_> = ids.zip(children).collect();
+        nodes.extend(nested);
+        nodes.push((LocalNodeId(0), table));
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(Tree::new(LocalNodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: LocalNodeId(0),
+        };
+        Adapter::new(
+            &AppContext::new(None),
+            Ignore,
+            update,
+            true,
+            WindowBounds::default(),
+            Ignore,
+        )
+    }
+
+    #[test]
+    fn a_table_with_only_some_of_its_rows_answers_for_those() -> crate::Result<()> {
         let cell_in_row = LocalNodeId(100);
         let mut cell_without_row = Node::new(Role::Cell);
         cell_without_row.set_column_index(1);
@@ -227,7 +256,7 @@ mod tests {
         row.set_row_index(44);
         row.set_selected(true);
         row.set_children([cell_in_row]);
-        let children = [
+        let children = vec![
             header("Start", 0),
             header("Text", 1),
             cell(41, 0, false),
@@ -236,26 +265,9 @@ mod tests {
             cell(42, 1, true),
             row,
         ];
-        let ids = (1..).map(LocalNodeId).take(children.len());
-        table.set_children(ids.clone().collect::<Vec<_>>());
-        let mut nodes: Vec<_> = ids.zip(children).collect();
-        nodes.push((cell_in_row, cell_without_row));
-        nodes.push((LocalNodeId(0), table));
-        let update = TreeUpdate {
-            nodes,
-            tree: Some(Tree::new(LocalNodeId(0))),
-            tree_id: TreeId::ROOT,
-            focus: LocalNodeId(0),
-        };
-        let context = AppContext::new(None);
-        let adapter = Adapter::new(
-            &context,
-            Ignore,
-            update,
-            true,
-            WindowBounds::default(),
-            Ignore,
-        );
+        let nested = vec![(cell_in_row, cell_without_row)];
+        let rows_only = table(vec![children[6].clone()], nested.clone());
+        let adapter = table(children, nested);
         let table = adapter.platform_node(adapter.root_id());
         let child = |index| table.child_at_index(index).map(Option::unwrap);
 
@@ -286,8 +298,11 @@ mod tests {
         );
         assert!(cell.interfaces()?.contains(Interface::TableCell));
         assert_eq!(cell.cell_position()?, (44, 1));
-        assert_eq!(table.index_at(44, 1)?, Some(6));
-        assert_eq!(table.cell_at_index(6)?, Some(cell.id()));
+        assert_eq!(table.index_at(44, 1)?, None);
+        assert_eq!(table.cell_at_index(6)?, None);
+        let rows_only = rows_only.platform_node(rows_only.root_id());
+        assert_eq!(rows_only.index_at(44, 1)?, Some(0));
+        assert_eq!(rows_only.cell_at_index(0)?, rows_only.cell_at(44, 1)?);
 
         let header = table.relative(child(1)?);
         assert!(!header.interfaces()?.contains(Interface::TableCell));
