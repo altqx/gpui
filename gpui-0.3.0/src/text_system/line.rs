@@ -588,10 +588,7 @@ impl<'a> DecorationRunLookup<'a> {
         byte_index >= start && byte_index < end
     }
 
-    fn lookup(&mut self, byte_index: usize) -> Option<(usize, Range<usize>, &'a DecorationRun)> {
-        if self.runs.is_empty() {
-            return None;
-        }
+    fn lookup(&mut self, byte_index: usize) -> Option<(usize, &'a DecorationRun)> {
         let idx = if self.contains(self.cursor, byte_index) {
             self.cursor
         } else if self.contains(self.cursor + 1, byte_index) {
@@ -606,9 +603,7 @@ impl<'a> DecorationRunLookup<'a> {
             self.cursor = idx;
             idx
         };
-        let start = self.starts[idx];
-        let run = &self.runs[idx];
-        Some((idx, start..start + run.len as usize, run))
+        Some((idx, &self.runs[idx]))
     }
 }
 
@@ -671,6 +666,20 @@ fn glyph_with_advance(
     if left_to_right { last } else { first }
 }
 
+fn merge_adjacent_spans<T>(
+    spans: &mut SmallVec<[(Pixels, Pixels, T); 8]>,
+    mut join: impl FnMut(&mut T, &T) -> bool,
+) {
+    spans.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    spans.dedup_by(|next, last| {
+        let joined = next.0 <= last.1 + px(0.5) && join(&mut last.2, &next.2);
+        if joined {
+            last.1 = last.1.max(next.1);
+        }
+        joined
+    });
+}
+
 fn flush_line_decorations(
     glyphs: &mut SmallVec<[VisualGlyphDecoration; 64]>,
     decoration_runs: &[DecorationRun],
@@ -694,7 +703,7 @@ fn flush_line_decorations(
     }
     let visual_spans = glyph_visual_spans(glyphs, line_right_x, fallback_half_width);
 
-    let mut underlines: SmallVec<[(Pixels, Pixels, UnderlineStyle, Range<usize>); 8]> =
+    let mut underlines: SmallVec<[(Pixels, Pixels, (UnderlineStyle, Range<usize>)); 8]> =
         SmallVec::new();
     let mut strikethroughs: SmallVec<[(Pixels, Pixels, StrikethroughStyle); 8]> = SmallVec::new();
 
@@ -715,7 +724,7 @@ fn flush_line_decorations(
                 thickness: run_underline.thickness,
                 wavy: run_underline.wavy,
             };
-            underlines.push((left_x, right_x, style, run_range));
+            underlines.push((left_x, right_x, (style, run_range)));
         }
         if let Some(run_strikethrough) = run.strikethrough.as_ref() {
             let style = StrikethroughStyle {
@@ -726,22 +735,18 @@ fn flush_line_decorations(
         }
     }
 
-    underlines.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
-    let mut merged_underlines: SmallVec<[(Pixels, Pixels, UnderlineStyle, Range<usize>); 8]> =
-        SmallVec::new();
-    for (left, right, style, range) in underlines {
-        if let Some(last) = merged_underlines.last_mut()
-            && last.2 == style
-            && left <= last.1 + px(0.5)
-        {
-            last.1 = last.1.max(right);
-            last.3.start = last.3.start.min(range.start);
-            last.3.end = last.3.end.max(range.end);
-        } else {
-            merged_underlines.push((left, right, style, range));
-        }
-    }
-    for (left, right, style, range) in merged_underlines {
+    merge_adjacent_spans(
+        &mut underlines,
+        |(last_style, last_range), (style, range)| {
+            let joined = last_style == style;
+            if joined {
+                last_range.start = last_range.start.min(range.start);
+                last_range.end = last_range.end.max(range.end);
+            }
+            joined
+        },
+    );
+    for (left, right, (style, range)) in underlines {
         paint_underline(
             range,
             point(left, line_y + underline_y_offset),
@@ -751,20 +756,8 @@ fn flush_line_decorations(
         );
     }
 
-    strikethroughs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
-    let mut merged_strikethroughs: SmallVec<[(Pixels, Pixels, StrikethroughStyle); 8]> =
-        SmallVec::new();
+    merge_adjacent_spans(&mut strikethroughs, |last, style| last == style);
     for (left, right, style) in strikethroughs {
-        if let Some(last) = merged_strikethroughs.last_mut()
-            && last.2 == style
-            && left <= last.1 + px(0.5)
-        {
-            last.1 = last.1.max(right);
-        } else {
-            merged_strikethroughs.push((left, right, style));
-        }
-    }
-    for (left, right, style) in merged_strikethroughs {
         window.paint_strikethrough(
             point(left, line_y + strikethrough_y_offset),
             right - left,
@@ -798,19 +791,8 @@ fn flush_line_backgrounds(
         };
         spans.push((left_x, right_x, bg));
     }
-    spans.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
-    let mut merged: SmallVec<[(Pixels, Pixels, Hsla); 8]> = SmallVec::new();
+    merge_adjacent_spans(&mut spans, |last, bg| last == bg);
     for (left, right, bg) in spans {
-        if let Some(last) = merged.last_mut()
-            && last.2 == bg
-            && left <= last.1 + px(0.5)
-        {
-            last.1 = last.1.max(right);
-        } else {
-            merged.push((left, right, bg));
-        }
-    }
-    for (left, right, bg) in merged {
         window.paint_quad(fill(
             Bounds {
                 origin: point(left, line_y),
@@ -899,7 +881,7 @@ fn paint_line(
                     anchor_position = glyph.position.x;
                 }
 
-                let color = if let Some((decoration_ix, _, style_run)) = lookup.lookup(glyph.index) {
+                let color = if let Some((decoration_ix, style_run)) = lookup.lookup(glyph.index) {
                     visual_glyphs.push(VisualGlyphDecoration {
                         left_x: glyph_origin.x,
                         index: glyph.index,
@@ -1027,7 +1009,7 @@ fn paint_line_background(
                     anchor_position = glyph.position.x;
                 }
 
-                if let Some((decoration_ix, _, _)) = lookup.lookup(glyph.index) {
+                if let Some((decoration_ix, _)) = lookup.lookup(glyph.index) {
                     visual_glyphs.push(VisualGlyphDecoration {
                         left_x: glyph_origin.x,
                         index: glyph.index,

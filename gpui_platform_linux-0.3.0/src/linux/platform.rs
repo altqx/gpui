@@ -896,48 +896,21 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
-
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        self.foreground_executor()
-            .spawn({
-                let directory = directory.to_owned();
-                let suggested_name = suggested_name.map(|s| s.to_owned());
-
-                async move {
-                    let mut request_builder =
-                        ashpd::desktop::file_chooser::SaveFileRequest::default()
-                            .identifier(identifier.await)
-                            .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
-
-                    if let Some(suggested_name) = suggested_name {
-                        request_builder = request_builder.current_name(suggested_name.as_str());
+        {
+            let response = self.prompt_for_new_path_with(NewPathPromptOptions {
+                directory: directory.to_owned(),
+                suggested_name: suggested_name.map(ToOwned::to_owned),
+                ..Default::default()
+            });
+            self.foreground_executor()
+                .spawn(async move {
+                    if let Ok(result) = response.await {
+                        let path = result.map(|response| response.map(|response| response.path));
+                        done_tx.send(path).ok();
                     }
-
-                    let request = match request_builder.send().await {
-                        Ok(request) => request,
-                        Err(err) => {
-                            let _ = done_tx.send(Err(file_picker_error(err)));
-                            return;
-                        }
-                    };
-
-                    let result = match request.response() {
-                        Ok(response) => Ok(response
-                            .uris()
-                            .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
-                    };
-                    let _ = done_tx.send(result);
-                }
-            })
-            .detach();
+                })
+                .detach();
+        }
 
         done_rx
     }

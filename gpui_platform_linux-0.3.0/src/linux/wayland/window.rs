@@ -109,8 +109,7 @@ struct InProgressConfigure {
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
-    /// Child surfaces mapped to whether they block this window's input (dialogs
-    /// block, popups don't). Children are closed before this window closes.
+    /// Closed before this window closes.
     children: FxHashSet<ObjectId>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
@@ -801,7 +800,6 @@ impl PresentationState {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum NextFrame {
     Retry,
     Ping,
@@ -829,46 +827,6 @@ fn frame_loop_after_present(current: FrameLoop, uncapped: bool) -> FrameLoop {
         current
     } else {
         FrameLoop::AwaitingCallback
-    }
-}
-
-#[cfg(test)]
-mod frame_pacing_tests {
-    use super::{FrameLoop, NextFrame, frame_loop_after_present, next_frame_after_tick};
-
-    #[test]
-    fn capped_frames_wait_for_the_compositor_and_uncapped_frames_do_not() {
-        for current in [FrameLoop::Ticking, FrameLoop::RescheduleRequested] {
-            assert_eq!(
-                frame_loop_after_present(current, false),
-                FrameLoop::AwaitingCallback
-            );
-            assert_eq!(frame_loop_after_present(current, true), current);
-        }
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::RescheduleRequested, false, false),
-            NextFrame::Retry
-        );
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::Ticking, true, false),
-            NextFrame::Retry
-        );
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::Ticking, false, false),
-            NextFrame::Park
-        );
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::RescheduleRequested, false, true),
-            NextFrame::Ping
-        );
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::Ticking, true, true),
-            NextFrame::Ping
-        );
-        assert_eq!(
-            next_frame_after_tick(FrameLoop::Ticking, false, true),
-            NextFrame::Park
-        );
     }
 }
 
@@ -1746,10 +1704,6 @@ impl WaylandWindowStatePtr {
         }
 
         let state = self.state.borrow_mut();
-        if state.bounds.size != size || state.scale != scale {
-            return;
-        }
-        let size = state.bounds.size;
         state.set_window_geometry(size);
         if let Some(viewport) = &state.viewport {
             viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);

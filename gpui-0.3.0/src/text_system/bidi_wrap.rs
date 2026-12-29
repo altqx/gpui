@@ -52,6 +52,7 @@ pub(crate) fn has_right_to_left(text: &str) -> bool {
     })
 }
 
+/// Whether the first strong character of `text` makes its paragraph run right to left.
 pub fn is_right_to_left_paragraph(text: &str) -> bool {
     matches!(get_base_direction(text), Direction::Rtl)
 }

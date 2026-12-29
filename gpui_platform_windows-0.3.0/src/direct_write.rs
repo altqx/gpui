@@ -115,7 +115,6 @@ struct DirectWriteState {
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
-    whole_pixel_advances: bool,
 }
 
 impl DirectWriteTextSystem {
@@ -173,7 +172,6 @@ impl DirectWriteTextSystem {
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
-                whole_pixel_advances: false,
             }),
         })
     }
@@ -249,10 +247,6 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             })
     }
 
-    fn set_whole_pixel_advances(&self, enabled: bool) {
-        self.state.write().whole_pixel_advances = enabled;
-    }
-
     fn recommended_rendering_mode(
         &self,
         _font_id: FontId,
@@ -272,7 +266,7 @@ impl DirectWriteState {
         factory: &IDWriteFactory5,
         fallbacks: Option<&FontFallbacks>,
     ) -> Option<IDWriteFontFallback> {
-        let effective = merge_fallbacks(fallbacks, self.default_fallbacks.as_ref())?;
+        let effective = FontFallbacks::merge(fallbacks, self.default_fallbacks.as_ref())?;
         if let Some(cached) = self.fallback_cache.get(&effective) {
             return cached.clone();
         }
@@ -685,24 +679,12 @@ impl DirectWriteState {
                     format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 }
 
-                let layout = if self.whole_pixel_advances {
-                    components.factory.CreateGdiCompatibleTextLayout(
-                        text_wide,
-                        &format,
-                        max_width,
-                        f32::INFINITY,
-                        1.0,
-                        None,
-                        false,
-                    )?
-                } else {
-                    components.factory.CreateTextLayout(
-                        text_wide,
-                        &format,
-                        max_width,
-                        f32::INFINITY,
-                    )?
-                };
+                let layout = components.factory.CreateTextLayout(
+                    text_wide,
+                    &format,
+                    max_width,
+                    f32::INFINITY,
+                )?;
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
                 utf8_offset += first_run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -1585,23 +1567,14 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             );
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
-            let whole_pixels = context.text_system.whole_pixel_advances;
-            let snap = |value: f32| {
-                if whole_pixels {
-                    (value + 0.5).floor()
-                } else {
-                    value
-                }
-            };
-            let baselineoriginx = snap(baselineoriginx);
             let mut rtl_origins = Vec::new();
             if is_rtl {
                 let mut pen = baselineoriginx;
                 for (glyph_idx, glyph_advance) in glyph_advances.iter().enumerate() {
                     let factory = &context.components.factory;
                     let origin = glyph_origin(factory, glyphrun, glyph_idx, measuringmode, pen)?;
-                    rtl_origins.push(snap(origin));
-                    pen -= snap(*glyph_advance);
+                    rtl_origins.push(origin);
+                    pen -= glyph_advance;
                 }
             }
             let mut advance = 0.0;
@@ -1609,12 +1582,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let id = GlyphId(*glyph_id as u32);
                 let is_emoji =
                     color_font && is_color_glyph(font_face, id, &context.components.factory);
-                let glyph_advance = snap(glyph_advances[glyph_idx]);
+                let glyph_advance = glyph_advances[glyph_idx];
                 let offset = glyph_offsets[glyph_idx];
                 let x = if is_rtl {
                     rtl_origins[glyph_idx]
                 } else {
-                    baselineoriginx + advance + snap(offset.advanceOffset)
+                    baselineoriginx + advance + offset.advanceOffset
                 };
                 let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
                 advance += glyph_advance;
@@ -1813,21 +1786,6 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
 
 fn font_weight_to_dwrite(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     DWRITE_FONT_WEIGHT(weight.0 as i32)
-}
-
-fn merge_fallbacks(
-    explicit: Option<&FontFallbacks>,
-    defaults: Option<&FontFallbacks>,
-) -> Option<FontFallbacks> {
-    let mut merged = Vec::new();
-    for list in [explicit, defaults].into_iter().flatten() {
-        for family in list.fallback_list() {
-            if !merged.iter().any(|existing| existing == family) {
-                merged.push(family.clone());
-            }
-        }
-    }
-    (!merged.is_empty()).then(|| FontFallbacks::from_fonts(merged))
 }
 
 fn get_font_names_from_collection(

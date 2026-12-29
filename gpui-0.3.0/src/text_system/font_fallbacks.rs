@@ -18,4 +18,17 @@ impl FontFallbacks {
     pub fn from_fonts(fonts: Vec<String>) -> Self {
         FontFallbacks(Arc::new(fonts))
     }
+
+    /// The explicit families, then the default ones not named yet. `None` when there are none.
+    pub fn merge(explicit: Option<&Self>, defaults: Option<&Self>) -> Option<Self> {
+        let mut merged = Vec::new();
+        for list in [explicit, defaults].into_iter().flatten() {
+            for family in list.fallback_list() {
+                if !merged.iter().any(|existing| existing == family) {
+                    merged.push(family.clone());
+                }
+            }
+        }
+        (!merged.is_empty()).then(|| Self::from_fonts(merged))
+    }
 }

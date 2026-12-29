@@ -1304,6 +1304,46 @@ pub struct VideoPlane {
     pub stride: u32,
 }
 
+impl VideoPlane {
+    /// Clamps `rect` (`[x, y, width, height]`, or the whole plane) to a `width` by `height` texture and
+    /// returns it with the byte range that holds it. `None` when it is empty or the plane is too small.
+    pub fn upload_region(
+        &self,
+        width: u32,
+        height: u32,
+        texel_bytes: u32,
+        rect: Option<[u32; 4]>,
+    ) -> Option<([u32; 4], Range<usize>)> {
+        let [x, y, w, h] = rect.unwrap_or([0, 0, width, height]);
+        let x = x.min(width);
+        let y = y.min(height);
+        let w = w.min(width - x);
+        let h = h.min(height - y);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row_bytes = width.saturating_mul(texel_bytes);
+        if self.stride < row_bytes {
+            log::warn!(
+                "Skipping video plane upload: stride {} < row_bytes {row_bytes} for {width}x{height}",
+                self.stride
+            );
+            return None;
+        }
+        let stride = self.stride as usize;
+        let start = y as usize * stride + x as usize * texel_bytes as usize;
+        let end = start + (h as usize - 1) * stride + w as usize * texel_bytes as usize;
+        if self.bytes.len() < end {
+            log::warn!(
+                "Skipping video plane upload: buffer {} < required {end} for {width}x{height} rect=({x},{y},{w},{h}) stride={stride}",
+                self.bytes.len()
+            );
+            return None;
+        }
+        Some(([x, y, w, h], start..end))
+    }
+}
+
 /// Driver memory that one video frame is written into, on any thread.
 ///
 /// The renderer copies it to the GPU without touching the pixels again. Dropping it gives the memory back to
@@ -1357,6 +1397,67 @@ pub struct VideoFrameData {
     /// It covers every change since the generation last painted on the surface. A renderer uploads the whole
     /// plane when it skipped that generation.
     pub dirty_rect: Option<[u32; 4]>,
+}
+
+impl VideoFrameData {
+    /// The values a shader needs to turn this frame's samples into RGB.
+    pub fn color_params(&self) -> VideoColorParams {
+        let (kr, kb) = match self.color_matrix {
+            VideoColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
+            VideoColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
+            VideoColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let matrix_coeffs = [
+            2.0 * (1.0 - kr),
+            -2.0 * kb * (1.0 - kb) / kg,
+            -2.0 * kr * (1.0 - kr) / kg,
+            2.0 * (1.0 - kb),
+        ];
+
+        let range_params = match (self.format.is_10bit(), self.color_range) {
+            (false, VideoColorRange::Limited) => {
+                [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
+            }
+            (false, VideoColorRange::Full) => [0.0, 1.0, 128.0 / 255.0, 1.0],
+            (true, VideoColorRange::Limited) => [
+                64.0 / 1023.0,
+                1023.0 / 876.0,
+                512.0 / 1023.0,
+                1023.0 / 896.0,
+            ],
+            (true, VideoColorRange::Full) => [0.0, 1.0, 512.0 / 1023.0, 1.0],
+        };
+
+        let sample_scale = match self.format {
+            VideoPixelFormat::Yuv420p8
+            | VideoPixelFormat::Yuv422p8
+            | VideoPixelFormat::Yuv444p8
+            | VideoPixelFormat::Nv12
+            | VideoPixelFormat::Rgba8Premul => 1.0,
+            VideoPixelFormat::Yuv420p10Le
+            | VideoPixelFormat::Yuv422p10Le
+            | VideoPixelFormat::Yuv444p10Le => 65535.0 / 1023.0,
+            VideoPixelFormat::P010Le => 65535.0 / 65472.0,
+        };
+
+        VideoColorParams {
+            range_params,
+            matrix_coeffs,
+            sample_scale,
+        }
+    }
+}
+
+/// YCbCr-to-RGB conversion constants for a [`VideoFrameData`].
+#[derive(Clone, Copy, Debug)]
+pub struct VideoColorParams {
+    /// Luma offset, luma scale, chroma offset and chroma scale.
+    pub range_params: [f32; 4],
+    /// Cr to red, Cb to green, Cr to green and Cb to blue.
+    pub matrix_coeffs: [f32; 4],
+    /// Scales a normalized texture sample to the format's full bit depth.
+    pub sample_scale: f32,
 }
 
 /// A planar YCbCr video frame painted into the scene.

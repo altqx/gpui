@@ -1109,12 +1109,7 @@ impl X11Window {
         }
     }
 
-    fn move_to(&self, origin: Point<Pixels>) {
-        let mut state = self.0.state.borrow_mut();
-        let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
-        let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
-        state.explicit_position = true;
-        state.restore_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
+    fn write_normal_hints(&self, state: &X11WindowState) {
         check_reply(
             || "X11 change of WM_SIZE_HINTS failed",
             state
@@ -1122,6 +1117,15 @@ impl X11Window {
                 .set_normal_hints(&*self.0.xcb, self.0.x_window),
         )
         .log_err();
+    }
+
+    fn move_to(&self, origin: Point<Pixels>) {
+        let mut state = self.0.state.borrow_mut();
+        let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
+        let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
+        state.explicit_position = true;
+        state.restore_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
+        self.write_normal_hints(&state);
         check_reply(
             || format!("X11 ConfigureWindow failed. x: {x}, y: {y}"),
             self.0.xcb.configure_window(
@@ -1797,13 +1801,7 @@ impl PlatformWindow for X11Window {
         let height = size.height.0 as u32;
         state.restore_bounds.size = size;
         if !state.is_resizable || state.explicit_position {
-            check_reply(
-                || "X11 change of WM_SIZE_HINTS failed",
-                state
-                    .normal_hints()
-                    .set_normal_hints(&*self.0.xcb, self.0.x_window),
-            )
-            .log_err();
+            self.write_normal_hints(&state);
         }
 
         check_reply(
@@ -1830,12 +1828,7 @@ impl PlatformWindow for X11Window {
             return;
         }
         state.min_size = size;
-        let size_hints = state.normal_hints();
-        check_reply(
-            || "X11 change of WM_SIZE_HINTS failed",
-            size_hints.set_normal_hints(&*self.0.xcb, self.0.x_window),
-        )
-        .log_err();
+        self.write_normal_hints(&state);
         xcb_flush(&self.0.xcb);
     }
 
@@ -1882,14 +1875,7 @@ impl PlatformWindow for X11Window {
             )
             .log_err()
             .and_then(|monitors| monitors.into_iter().find(|monitor| monitor.id() == display));
-            let current = X11Display::containing(
-                &self.0.xcb,
-                state.scale_factor,
-                state.x_screen_index,
-                state.bounds.center(),
-            )
-            .ok()
-            .map(|monitor| monitor.id());
+            let current = self.display().map(|display| display.id());
             (
                 target,
                 current == Some(display),

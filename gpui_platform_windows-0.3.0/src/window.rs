@@ -1130,19 +1130,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
-        unsafe {
-            if IsWindowVisible(self.inner.hwnd).as_bool() {
-                let command = if IsZoomed(self.inner.hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
-                };
-                ShowWindowAsync(self.inner.hwnd, command).ok().log_err();
-            } else if let Some(mut status) = self.state.initial_placement.take() {
-                status.state = WindowOpenState::Maximized;
-                self.state.initial_placement.set(Some(status));
-            }
-        }
+        let is_shown_maximized = unsafe {
+            IsWindowVisible(self.inner.hwnd).as_bool() && IsZoomed(self.inner.hwnd).as_bool()
+        };
+        self.set_maximized(!is_shown_maximized);
     }
 
     fn set_maximized(&self, maximized: bool) {

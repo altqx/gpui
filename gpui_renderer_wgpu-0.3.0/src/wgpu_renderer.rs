@@ -5,8 +5,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintVideoFrame, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, VideoColorMatrix, VideoColorRange, VideoPixelFormat, VideoSurfaceId,
-    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    ScaledPixels, Scene, Size, VideoPixelFormat, VideoSurfaceId, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -119,44 +119,7 @@ struct VideoFrameParams {
 impl VideoFrameParams {
     fn from_paint(paint: &PaintVideoFrame, packed_u16: bool) -> Self {
         let frame = &paint.frame;
-        let (kr, kb) = match frame.color_matrix {
-            VideoColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
-            VideoColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
-            VideoColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-        };
-        let kg = 1.0 - kr - kb;
-        let matrix_coeffs = [
-            2.0 * (1.0 - kr),
-            -2.0 * kb * (1.0 - kb) / kg,
-            -2.0 * kr * (1.0 - kr) / kg,
-            2.0 * (1.0 - kb),
-        ];
-
-        let range_params = match (frame.format.is_10bit(), frame.color_range) {
-            (false, VideoColorRange::Limited) => {
-                [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
-            }
-            (false, VideoColorRange::Full) => [0.0, 1.0, 128.0 / 255.0, 1.0],
-            (true, VideoColorRange::Limited) => [
-                64.0 / 1023.0,
-                1023.0 / 876.0,
-                512.0 / 1023.0,
-                1023.0 / 896.0,
-            ],
-            (true, VideoColorRange::Full) => [0.0, 1.0, 512.0 / 1023.0, 1.0],
-        };
-
-        let sample_scale = match frame.format {
-            VideoPixelFormat::Yuv420p8
-            | VideoPixelFormat::Yuv422p8
-            | VideoPixelFormat::Yuv444p8
-            | VideoPixelFormat::Nv12
-            | VideoPixelFormat::Rgba8Premul => 1.0,
-            VideoPixelFormat::Yuv420p10Le
-            | VideoPixelFormat::Yuv422p10Le
-            | VideoPixelFormat::Yuv444p10Le => 65535.0 / 1023.0,
-            VideoPixelFormat::P010Le => 65535.0 / 65472.0,
-        };
+        let color = frame.color_params();
 
         let layout_flags = (frame.format.is_biplanar() as u32)
             | ((packed_u16 as u32) << 1)
@@ -165,9 +128,9 @@ impl VideoFrameParams {
         Self {
             bounds: paint.bounds.into(),
             content_mask: paint.content_mask.bounds.into(),
-            range_params,
-            matrix_coeffs,
-            sample_scale,
+            range_params: color.range_params,
+            matrix_coeffs: color.matrix_coeffs,
+            sample_scale: color.sample_scale,
             layout_flags,
             _pad: [0; 2],
         }
@@ -796,6 +759,16 @@ impl WgpuRendererCore {
             ],
         });
 
+        let plane = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let video_frames = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("video_frames_layout"),
             entries: &[
@@ -811,36 +784,9 @@ impl WgpuRendererCore {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                plane(1),
+                plane(2),
+                plane(3),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2240,63 +2186,27 @@ impl WgpuRendererCore {
         plane: &gpui::VideoPlane,
         rect: Option<[u32; 4]>,
     ) {
-        let bpp = Self::video_texel_bytes(format);
-        let (rx, ry, rw, rh) = match rect {
-            Some([x, y, w, h]) => {
-                let x = x.min(width);
-                let y = y.min(height);
-                let w = w.min(width - x);
-                let h = h.min(height - y);
-                (x, y, w, h)
-            }
-            None => (0, 0, width, height),
+        let Some(([x, y, w, h], bytes)) =
+            plane.upload_region(width, height, Self::video_texel_bytes(format), rect)
+        else {
+            return;
         };
-        if rw == 0 || rh == 0 {
-            return;
-        }
-        let full_row_bytes = width.saturating_mul(bpp);
-        if plane.stride < full_row_bytes {
-            warn!(
-                "Skipping video plane upload: stride {} < row_bytes {} for {}x{}",
-                plane.stride, full_row_bytes, width, height
-            );
-            return;
-        }
-        let start = ry as usize * plane.stride as usize + rx as usize * bpp as usize;
-        let sub_row_bytes = rw as usize * bpp as usize;
-        let span = (rh as usize - 1) * plane.stride as usize + sub_row_bytes;
-        let end = start + span;
-        if plane.bytes.len() < end {
-            warn!(
-                "Skipping video plane upload: buffer {} < required {} for {}x{} rect=({},{},{},{}) stride={}",
-                plane.bytes.len(),
-                end,
-                width,
-                height,
-                rx,
-                ry,
-                rw,
-                rh,
-                plane.stride
-            );
-            return;
-        }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: rx, y: ry, z: 0 },
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &plane.bytes[start..end],
+            &plane.bytes[bytes],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(plane.stride),
                 rows_per_image: None,
             },
             wgpu::Extent3d {
-                width: rw,
-                height: rh,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
@@ -3471,18 +3381,6 @@ impl WgpuHeadlessRenderer {
 
     pub fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.render(scene, size, true)
-    }
-
-    pub fn wait_idle(&self) -> anyhow::Result<()> {
-        self.core
-            .resources
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
-            .map_err(|error| anyhow::anyhow!("Failed to wait for GPU idle: {error}"))?;
-        Ok(())
     }
 }
 
