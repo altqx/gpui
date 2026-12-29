@@ -591,6 +591,13 @@ impl Adapter {
     }
 }
 
+fn add_subtree_ids(node: Node<'_>, ids: &mut Vec<NodeId>) {
+    ids.push(node.id());
+    for child in node.children() {
+        add_subtree_ids(child, ids);
+    }
+}
+
 fn root_window(current_state: &TreeState) -> Option<Node<'_>> {
     const WINDOW_ROLES: &[Role] = &[Role::AlertDialog, Role::Dialog, Role::Window];
     let root = current_state.root();
@@ -603,8 +610,12 @@ fn root_window(current_state: &TreeState) -> Option<Node<'_>> {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        let root_id = self.context.read_tree().state().root_id();
-        self.window_destroyed(root_id);
+        let mut ids = Vec::new();
+        add_subtree_ids(self.context.read_tree().state().root(), &mut ids);
+        self.window_destroyed(ids[0]);
+        for id in ids {
+            self.unregister_interfaces(id, InterfaceSet::all());
+        }
         // Note: We deliberately do the following here, not in a Drop
         // implementation on context, because AppContext owns a second
         // strong reference to Context, and we need that to be released.
@@ -617,10 +628,14 @@ mod tests {
     use super::Adapter;
     use crate::{AdapterCallback, AppContext, CacheEvent, Event, InterfaceSet, WindowBounds};
     use accesskit::{
-        ActionHandler, ActionRequest, Node, NodeId as LocalNodeId, Role, Tree, TreeId, TreeUpdate,
+        ActionHandler, ActionRequest, Node, NodeId as LocalNodeId, Rect, Role, Tree, TreeId,
+        TreeUpdate,
     };
     use accesskit_consumer::NodeId;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum CacheOp {
@@ -643,6 +658,23 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct Registered(Arc<Mutex<HashMap<NodeId, InterfaceSet>>>);
+
+    impl AdapterCallback for Registered {
+        fn register_interfaces(&self, _: &Adapter, id: NodeId, added: InterfaceSet) {
+            let mut registered = self.0.lock().unwrap();
+            let interfaces = registered.entry(id).or_default();
+            *interfaces = *interfaces | added;
+        }
+        fn unregister_interfaces(&self, _: &Adapter, id: NodeId, removed: InterfaceSet) {
+            let mut registered = self.0.lock().unwrap();
+            let interfaces = registered.entry(id).or_default();
+            *interfaces = *interfaces & (*interfaces ^ removed);
+        }
+        fn emit_event(&self, _: &Adapter, _: Event) {}
     }
 
     struct NoOpActionHandler;
@@ -692,6 +724,40 @@ mod tests {
             tree_id: TreeId::ROOT,
             focus: LocalNodeId(0),
         }
+    }
+
+    #[test]
+    fn a_closed_window_leaves_no_interfaces_registered() {
+        let registered = Registered::default();
+        let list = |height| {
+            let mut list = with_children(Role::List, &[LocalNodeId(2), LocalNodeId(3)]);
+            list.set_bounds(Rect::new(0.0, 0.0, 10.0, height));
+            list.set_clips_children();
+            (LocalNodeId(1), list)
+        };
+        let item = |id, top| {
+            let mut item = Node::new(Role::ListItem);
+            item.set_bounds(Rect::new(0.0, top, 10.0, top + 10.0));
+            (LocalNodeId(id), item)
+        };
+        let mut initial = initial_tree();
+        initial.nodes[1] = list(20.0);
+        initial.nodes.extend([item(2, 0.0), item(3, 10.0)]);
+        let mut adapter = Adapter::new(
+            &AppContext::new(None),
+            registered.clone(),
+            initial,
+            false,
+            WindowBounds::default(),
+            NoOpActionHandler,
+        );
+        let is_registered = |interfaces: &InterfaceSet| *interfaces != InterfaceSet::empty();
+        assert_eq!(registered.0.lock().unwrap().len(), 4);
+        assert!(registered.0.lock().unwrap().values().all(is_registered));
+
+        adapter.update(update(vec![list(0.0)]));
+        drop(adapter);
+        assert!(!registered.0.lock().unwrap().values().any(is_registered));
     }
 
     #[test]

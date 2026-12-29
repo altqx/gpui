@@ -667,13 +667,13 @@ impl Style {
                     (true, true) => return None,
                     // x visible, y hidden
                     (true, false) => Bounds::from_corners(
-                        point(min.x, bounds.origin.y),
-                        point(max.x, bounds.bottom_right().y),
+                        point(bounds.origin.x, min.y),
+                        point(bounds.bottom_right().x, max.y),
                     ),
                     // x hidden, y visible
                     (false, true) => Bounds::from_corners(
-                        point(bounds.origin.x, min.y),
-                        point(bounds.bottom_right().x, max.y),
+                        point(min.x, bounds.origin.y),
+                        point(max.x, bounds.bottom_right().y),
                     ),
                     // both hidden
                     (false, false) => Bounds::from_corners(min, max),
@@ -1333,6 +1333,30 @@ mod tests {
     use crate::{blue, green, px, red, yellow};
 
     use super::*;
+
+    #[test]
+    fn overflow_mask_insets_the_border_of_the_clipped_axis() {
+        let outer = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(80.)));
+        for (x, y, origin, extent) in [
+            (Overflow::Visible, Overflow::Scroll, (0., 2.), (100., 76.)),
+            (Overflow::Hidden, Overflow::Visible, (2., 0.), (96., 80.)),
+            (Overflow::Hidden, Overflow::Scroll, (2., 2.), (96., 76.)),
+        ] {
+            let style = Style {
+                overflow: Point { x, y },
+                border_widths: Edges::all(px(2.).into()),
+                border_color: Some(red()),
+                ..Default::default()
+            };
+            assert_eq!(
+                style.overflow_mask(outer, px(16.)).map(|mask| mask.bounds),
+                Some(Bounds::new(
+                    point(px(origin.0), px(origin.1)),
+                    size(px(extent.0), px(extent.1)),
+                )),
+            );
+        }
+    }
 
     #[test]
     fn test_basic_highlight_style_combination() {

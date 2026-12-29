@@ -1518,7 +1518,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the position in set of this element.
+    /// Set the zero-based position in set of this element.
     fn aria_position_in_set(mut self, position: usize) -> Self {
         self.interactivity().aria.position_in_set = Some(position);
         self
@@ -2342,7 +2342,7 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
                 if let Some(element_state) = element_state.as_ref()
-                    && cx.has_active_drag()
+                    && (cx.has_active_drag() || cx.is_window_blocked(window.handle.id))
                 {
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
                         *pending_mouse_down.borrow_mut() = None;
@@ -2721,6 +2721,22 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            if window.a11y.is_active()
+                                                && let Some(global_id) = global_id
+                                                && !self.click_listeners.is_empty()
+                                                && !self.a11y_action_listeners.iter().any(
+                                                    |(action, _)| {
+                                                        *action == accesskit::Action::Click
+                                                    },
+                                                )
+                                            {
+                                                window.on_a11y_click(
+                                                    global_id.accesskit_node_id(),
+                                                    hitbox.clone(),
+                                                    self.click_listeners.clone(),
+                                                );
+                                            }
+
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),
@@ -2996,13 +3012,16 @@ impl Interactivity {
                     .cloned()
             });
             let current_view = window.current_view();
+            let painted_hovered = hitbox.is_hovered(window);
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
                     .as_ref()
                     .is_some_and(|state| state.borrow().element);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
+                if phase == DispatchPhase::Capture
+                    && (hovered != was_hovered || hovered != painted_hovered)
+                {
                     if let Some(hover_state) = &hover_state {
                         hover_state.borrow_mut().element = hovered;
                         cx.notify(current_view);
@@ -3104,8 +3123,14 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            let left_is_held = pending_mouse_down
+                                .as_ref()
+                                .is_some_and(|pending| pending.button == MouseButton::Left);
+                            if event.button == MouseButton::Left || !left_is_held {
+                                *pending_mouse_down = Some(event.clone());
+                                window.refresh();
+                            }
                         }
                     }
                 });
@@ -3146,6 +3171,7 @@ impl Interactivity {
                                 value: listener.value,
                                 cursor_offset,
                                 cursor_style: drag_cursor_style,
+                                source_window: window.handle.id,
                                 external_payload_source,
                             });
                             pending_mouse_down.take();
@@ -3231,10 +3257,16 @@ impl Interactivity {
                         // propagation.
                         DispatchPhase::Capture => {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
+                            if pending_mouse_down
+                                .as_ref()
+                                .is_none_or(|pending| pending.button != event.button)
+                            {
+                                return;
+                            }
+                            if hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
                                 window.refresh();
-                            } else if pending_mouse_down.is_some() {
+                            } else {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
                                 // This avoids dragging elements that changed their position
@@ -3352,9 +3384,9 @@ impl Interactivity {
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
-                            })
+                            && source_bounds
+                                .as_ref()
+                                .is_some_and(|bounds| window.pointer_is_over(bounds.get()))
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3586,6 +3618,7 @@ impl Interactivity {
                         !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                     } else if let Some(element_state) = element_state.as_ref() {
                         !window.last_input_was_touch()
+                            && !window.pointer_left
                             && element_state
                                 .hover_state
                                 .as_ref()
@@ -3605,6 +3638,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state.as_ref() {
                     !window.last_input_was_touch()
+                        && !window.pointer_left
                         && element_state
                             .hover_state
                             .as_ref()
@@ -4142,7 +4176,7 @@ fn handle_tooltip_check_visible_and_update(
     }
 
     let is_hovered = check_is_hovered(window)
-        || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position()));
+        || (tooltip_is_hoverable && window.pointer_is_over(tooltip_bounds));
     let action = match active_tooltip.borrow().as_ref() {
         Some(ActiveTooltip::Visible { tooltip, .. }) => {
             if is_hovered {
@@ -4700,6 +4734,17 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+
+        move_mouse(cx, point(px(25.), px(25.)));
+        assert_eq!(anonymous_paint_count.get(), 2);
+        assert_eq!(stateful_width.get(), px(20.));
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(MouseExitEvent::default().to_platform_input(), cx);
+        })
+        .unwrap();
+        assert_eq!(anonymous_paint_count.get(), 2);
+        assert_eq!(stateful_width.get(), px(10.));
     }
 
     struct HoverListenerLayoutTestView {
@@ -4867,9 +4912,53 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
+            window.draw(cx).clear(cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false, true, false]);
+    }
+
+    struct ClickButtonsTestView {
+        listens_to_aux_clicks: bool,
+        clicked_buttons: Rc<RefCell<Vec<MouseButton>>>,
+    }
+
+    impl Render for ClickButtonsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let record = |clicked_buttons: &Rc<RefCell<Vec<MouseButton>>>, button| {
+                let clicked_buttons = clicked_buttons.clone();
+                move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    clicked_buttons.borrow_mut().push(button)
+                }
+            };
+            div()
+                .id("target")
+                .size(px(20.))
+                .on_click(record(&self.clicked_buttons, MouseButton::Left))
+                .when(self.listens_to_aux_clicks, |target| {
+                    target.on_aux_click(record(&self.clicked_buttons, MouseButton::Right))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn left_click_fires_only_when_the_left_button_is_released(cx: &mut TestAppContext) {
+        let position = point(px(10.), px(10.));
+        for listens_to_aux_clicks in [false, true] {
+            let clicked_buttons = Rc::new(RefCell::new(Vec::new()));
+            let (_, cx) = cx.add_window_view(|_, _| ClickButtonsTestView {
+                listens_to_aux_clicks,
+                clicked_buttons: clicked_buttons.clone(),
+            });
+
+            cx.simulate_mouse_down(position, MouseButton::Left, Default::default());
+            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+            assert!(clicked_buttons.borrow().is_empty());
+
+            cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+            assert_eq!(*clicked_buttons.borrow(), [MouseButton::Left]);
+        }
     }
 
     #[gpui::test]
@@ -5417,36 +5506,43 @@ mod tests {
 
     #[test]
     fn tooltip_hides_after_mouse_leaves_origin() {
-        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+        let move_away = MouseMoveEvent {
+            position: point(px(75.), px(75.)),
+            modifiers: Default::default(),
+            pressed_button: None,
+        }
+        .to_platform_input();
+        let leave_window = MouseExitEvent {
+            position: point(px(10.), px(10.)),
+            ..Default::default()
+        }
+        .to_platform_input();
 
-        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
-        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+        for event in [move_away, leave_window] {
+            let (mut test_app, any_window, captured_active_tooltip) =
+                setup_tooltip_owner_test(None);
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-        test_app.run_until_parked();
+            let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+            let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        assert!(matches!(
-            active_tooltip.borrow().as_ref(),
-            Some(ActiveTooltip::Visible { .. })
-        ));
+            test_app
+                .dispatcher
+                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            test_app.run_until_parked();
 
-        test_app
-            .update_window(any_window, |_, window, cx| {
-                window.dispatch_event(
-                    MouseMoveEvent {
-                        position: point(px(75.), px(75.)),
-                        modifiers: Default::default(),
-                        pressed_button: None,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-            })
-            .unwrap();
+            assert!(matches!(
+                active_tooltip.borrow().as_ref(),
+                Some(ActiveTooltip::Visible { .. })
+            ));
 
-        assert!(active_tooltip.borrow().is_none());
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+
+            assert!(active_tooltip.borrow().is_none());
+        }
     }
 
     struct MouseDownOutOwner {

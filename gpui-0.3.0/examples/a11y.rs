@@ -212,7 +212,7 @@ impl Render for A11yDemo {
                                     .id(("task", i))
                                     .role(Role::ListItem)
                                     .aria_label(SharedString::from(*label))
-                                    .aria_position_in_set(i + 1)
+                                    .aria_position_in_set(i)
                                     .aria_size_of_set(3)
                                     .py_1()
                                     .px_2()

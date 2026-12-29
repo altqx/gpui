@@ -373,12 +373,13 @@ pub(crate) fn not_supported() -> Error {
     HRESULT(UIA_E_NOTSUPPORTED as _).into()
 }
 
-pub(crate) fn client_top_left(hwnd: WindowHandle) -> Point {
+pub(crate) fn client_top_left(hwnd: WindowHandle) -> Result<Point> {
     let mut result = POINT::default();
-    // If ClientToScreen fails, that means the window is gone.
-    // That's an unexpected condition, so we should fail loudly.
-    unsafe { ClientToScreen(hwnd.0, &mut result) }.unwrap();
-    Point::new(result.x.into(), result.y.into())
+    // SAFETY: `result` is a valid `POINT` for the call.
+    unsafe { ClientToScreen(hwnd.0, &mut result) }
+        .ok()
+        .map_err(|_| element_not_available())?;
+    Ok(Point::new(result.x.into(), result.y.into()))
 }
 
 pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<BSTR> {

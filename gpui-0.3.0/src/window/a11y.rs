@@ -344,8 +344,10 @@ impl A11y {
         mem::replace(&mut self.record_complete, false)
     }
 
-    /// Marks the record as unusable after a frame drawn without a11y.
+    /// Drops the record when a frame is drawn without a11y.
     pub(crate) fn invalidate_record(&mut self) {
+        self.current = A11yFrameRecord::default();
+        self.previous = A11yFrameRecord::default();
         self.record_complete = false;
     }
 
@@ -365,6 +367,7 @@ impl A11y {
             self.current.node_info = self.nodes.node_info.clone();
         }
         self.current.nodes = update.nodes.clone();
+        self.previous = A11yFrameRecord::default();
         self.record_complete = true;
         update
     }
@@ -375,7 +378,23 @@ impl A11y {
             focusables: self.current.focusables.len(),
             bounds: self.current.bounds.len(),
             active_descendant_claims: self.current.active_descendant_claims.len(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+            overlay_focus: self.nodes.overlay_focus,
         }
+    }
+
+    pub(crate) fn truncate_prepaint(&mut self, index: A11yPrepaintIndex) {
+        self.nodes.truncate(index);
+        for (id, _) in self.current.focusables.drain(index.focusables..) {
+            self.focus_ids.remove(&id);
+        }
+        for (id, _) in self.current.bounds.drain(index.bounds..) {
+            self.node_bounds.remove(&id);
+        }
+        self.current
+            .active_descendant_claims
+            .truncate(index.active_descendant_claims);
     }
 
     pub(crate) fn paint_index(&self) -> usize {
@@ -516,13 +535,16 @@ fn slice<T>(items: &[T], range: Range<usize>) -> &[T] {
     items.get(range).unwrap_or_default()
 }
 
-/// Lengths of the per-frame a11y record at a point in prepaint.
+/// Lengths of the per-frame a11y record, and the reported focus, at a point in prepaint.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct A11yPrepaintIndex {
     nodes: usize,
     focusables: usize,
     bounds: usize,
     active_descendant_claims: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+    overlay_focus: Option<NodeId>,
 }
 
 /// A node that asked to be reported as focused instead of the focused element.
@@ -730,6 +752,29 @@ impl A11yNodeBuilder {
         }
     }
 
+    fn truncate(&mut self, index: A11yPrepaintIndex) {
+        self.focus = index.focus;
+        self.active_descendant = index.active_descendant;
+        self.overlay_focus = index.overlay_focus;
+        if self.all_nodes.len() == index.nodes {
+            return;
+        }
+        for (id, _) in self.all_nodes.drain(index.nodes..) {
+            self.seen_ids.remove(&id);
+            #[cfg(debug_assertions)]
+            self.node_info.remove(&id);
+        }
+        if let Some(parent) = self.nodes_stack.last_mut() {
+            let children: Vec<NodeId> = parent
+                .children()
+                .iter()
+                .copied()
+                .filter(|child| self.seen_ids.contains(child))
+                .collect();
+            parent.set_children(children);
+        }
+    }
+
     /// Push the root node to start a new frame.
     fn begin_frame(&mut self, root_node: accesskit::Node) {
         self.all_nodes.clear();
@@ -897,7 +942,7 @@ mod tests {
     use crate::FocusId;
     use accesskit::{NodeId, Role};
     use std::cell::Cell;
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
     use std::sync::{Arc, atomic::AtomicBool};
 
     fn test_node() -> accesskit::Node {
@@ -1189,6 +1234,35 @@ mod tests {
         assert_eq!(update.focus, a);
     }
 
+    #[test]
+    fn action_listeners_are_released_when_their_element_or_accessibility_goes_away() {
+        fn add_listener(a11y: &mut A11y) -> Weak<()> {
+            let captured = Rc::new(());
+            let weak = Rc::downgrade(&captured);
+            a11y.add_action_listener(
+                NodeId(1),
+                accesskit::Action::Click,
+                Box::new(move |_, _, _| {
+                    let _ = &captured;
+                }),
+            );
+            weak
+        }
+
+        let mut a11y = new_a11y();
+        let removed = add_listener(&mut a11y);
+        a11y.end_frame(Default::default());
+        assert_eq!(removed.strong_count(), 1);
+        a11y.begin_frame();
+        let deactivated = add_listener(&mut a11y);
+        a11y.end_frame(Default::default());
+        assert_eq!(removed.strong_count(), 0);
+
+        assert_eq!(deactivated.strong_count(), 1);
+        a11y.invalidate_record();
+        assert_eq!(deactivated.strong_count(), 0);
+    }
+
     struct ReplayRoot {
         panel: crate::Entity<ReplayPanel>,
         status: crate::Entity<ReplayStatus>,
@@ -1263,6 +1337,172 @@ mod tests {
                 .role(Role::Status)
                 .aria_label(self.text.clone())
         }
+    }
+
+    struct RetriedList {
+        focus: crate::FocusHandle,
+    }
+
+    impl RetriedList {
+        fn prepaint_row(
+            focus: &crate::FocusHandle,
+            top: f32,
+            window: &mut crate::Window,
+            cx: &mut crate::App,
+        ) {
+            use crate::{
+                InteractiveElement as _, IntoElement as _, StatefulInteractiveElement as _,
+                Styled as _, px,
+            };
+            crate::div()
+                .id("row")
+                .role(Role::ListItem)
+                .aria_label("row")
+                .track_focus(focus)
+                .size(px(20.))
+                .into_any_element()
+                .prepaint_as_root(
+                    crate::point(px(0.), px(top)),
+                    crate::AvailableSpace::min_size(),
+                    window,
+                    cx,
+                );
+        }
+    }
+
+    impl crate::Render for RetriedList {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{
+                InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+                Styled as _,
+            };
+            let focus = self.focus.clone();
+            crate::div()
+                .id("list")
+                .role(Role::List)
+                .aria_label("list")
+                .size_full()
+                .child(crate::canvas(
+                    move |_, window, cx| {
+                        let abandoned: Result<(), ()> = window.transact(|window| {
+                            Self::prepaint_row(&focus, 50., window, cx);
+                            Err(())
+                        });
+                        assert!(abandoned.is_err());
+                        Self::prepaint_row(&focus, 10., window, cx);
+                    },
+                    |_, _, _, _| {},
+                ))
+        }
+    }
+
+    #[crate::test]
+    fn abandoned_prepaint_leaves_no_nodes_behind(cx: &mut crate::TestAppContext) {
+        let (list, cx) = cx.add_window_view(|_, cx| RetriedList {
+            focus: cx.focus_handle(),
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            let focus = list.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+
+            let (row, node) = node_labeled(window, "row").expect("row node");
+            assert_eq!(node.bounds().expect("row bounds").y0, 20.);
+            let (_, list) = node_labeled(window, "list").expect("list node");
+            assert_eq!(list.children(), &[row]);
+            assert_eq!(window.a11y.nodes.focus, Some(row));
+        });
+    }
+
+    struct ClippedButton {
+        clipped_clicks: usize,
+        footer_clicks: usize,
+    }
+
+    impl crate::Render for ClippedButton {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            cx: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{
+                InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+                Styled as _, div, px,
+            };
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .h(px(50.))
+                        .overflow_hidden()
+                        .child(div().h(px(60.)))
+                        .child(
+                            div()
+                                .id("clipped")
+                                .role(Role::Button)
+                                .aria_label("clipped")
+                                .h(px(20.))
+                                .on_click(cx.listener(|this, _, _, _| this.clipped_clicks += 1)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("footer")
+                        .role(Role::Button)
+                        .aria_label("footer")
+                        .h(px(50.))
+                        .on_click(cx.listener(|this, _, _, _| this.footer_clicks += 1)),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn assistive_click_reaches_its_target_unless_a_dialog_blocks_the_window(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::AppContext as _;
+
+        let (view, cx) = cx.add_window_view(|_, _| ClippedButton {
+            clipped_clicks: 0,
+            footer_clicks: 0,
+        });
+        cx.simulate_accessibility_activation();
+        let click = |label: &str, cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let (target_node, _) = node_labeled(window, label).expect("button node");
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            view.read_with(cx, |view, _| (view.clipped_clicks, view.footer_clicks))
+        };
+
+        assert_eq!(click("clipped", cx), (1, 0));
+        assert_eq!(click("footer", cx), (1, 1));
+
+        cx.update(|_, cx| {
+            cx.open_window_sync(
+                crate::WindowOptions {
+                    application_modal: true,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| crate::Empty),
+            )
+            .expect("modal window opens");
+        });
+        assert_eq!(click("clipped", cx), (1, 1));
     }
 
     fn node_labeled(window: &crate::Window, label: &str) -> Option<(NodeId, accesskit::Node)> {

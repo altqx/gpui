@@ -294,7 +294,8 @@ impl AsyncApp {
         app.update(|cx| cx.update_global(update))
     }
 
-    /// Run something using this entity and cx, when the returned struct is dropped
+    /// Run something using this entity and cx, when the returned struct is dropped.
+    /// If the app is being updated at that moment, it runs on the foreground once the update ends.
     pub fn on_drop<T: 'static, Callback: FnOnce(&mut T, &mut Context<T>) + 'static>(
         &self,
         entity: &WeakEntity<T>,
@@ -303,7 +304,17 @@ impl AsyncApp {
         let entity = entity.clone();
         let mut cx = self.clone();
         gpui_util::defer(move || {
-            entity.update(&mut cx, f).ok();
+            let Some(app) = cx.app.upgrade() else {
+                return;
+            };
+            if app.try_borrow_mut().is_ok() {
+                entity.update(&mut cx, f).ok();
+            } else if entity.is_upgradable() {
+                cx.spawn(async move |cx| {
+                    entity.update(cx, f).ok();
+                })
+                .detach();
+            }
         })
     }
 }

@@ -439,7 +439,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.poll_duration()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         f.write_str("Tasks that ran the longest\n")?;
@@ -448,7 +448,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.since_spawn()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         Ok(())
@@ -477,14 +477,14 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -773,14 +773,12 @@ fn clear_trace_buffers() {
         let mut timings = timings.lock();
         timings.timings.clear();
         timings.timings.shrink_to_fit();
-        timings.total_pushed = 0;
     }
     #[cfg(feature = "profiler")]
     {
         let mut frames = FRAME_TIMINGS.lock();
         frames.timings.clear();
         frames.timings.shrink_to_fit();
-        frames.total_pushed = 0;
     }
 }
 
@@ -2057,6 +2055,57 @@ mod tests {
                 .collect_unseen()
                 .iter()
                 .all(|event| !event_matches_window(*event, window_id))
+        );
+    }
+
+    #[test]
+    fn a_collector_sees_the_frames_recorded_after_tracing_restarts() {
+        let _trace_test_guard = TraceTestGuard::new();
+        set_trace_enabled(true);
+        let window_id = WindowId::from(0x5EE4);
+        let mut window_profiler =
+            WindowProfiler::new(window_id).expect("window profiler should initialize");
+        let mut collector = FrameTimingCollector::new();
+        window_profiler.begin_draw();
+        window_profiler.end_draw(None, 0);
+        collector.collect_unseen();
+
+        set_trace_enabled(false);
+        set_trace_enabled(true);
+        window_profiler.begin_draw();
+        window_profiler.end_draw(None, 0);
+
+        assert!(
+            collector
+                .collect_unseen()
+                .iter()
+                .any(|event| event_matches_window(*event, window_id))
+        );
+    }
+
+    #[test]
+    fn long_polls_replace_short_polls_of_old_tasks() {
+        let spawned = Instant::now();
+        let start = spawned + Duration::from_secs(3600);
+        let poll = |spawned, length| TaskTiming {
+            location: std::panic::Location::caller(),
+            spawned: SpawnTime(spawned),
+            start,
+            end: YieldTime(start + length),
+        };
+        let mut stats = TaskStatistics::default();
+        for _ in 0..5 {
+            stats.add_yield_timing(poll(spawned, Duration::from_millis(1)));
+        }
+
+        let blocking = Duration::from_secs(2);
+        stats.add_yield_timing(poll(start, blocking));
+
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .any(|timing| timing.poll_duration() == blocking)
         );
     }
 

@@ -644,39 +644,22 @@ impl ScrollDelta {
     }
 
     /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Each axis is added together unless its deltas have opposite signs, in which case
+    /// the second delta (other) is used, effectively overriding the first delta.
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
+                let x = if a.x.0 * b.x.0 >= 0. { a.x + b.x } else { b.x };
 
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
+                let y = if a.y.0 * b.y.0 >= 0. { a.y + b.y } else { b.y };
 
                 ScrollDelta::Pixels(point(x, y))
             }
 
             (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
+                let x = if a.x * b.x >= 0. { a.x + b.x } else { b.x };
 
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
+                let y = if a.y * b.y >= 0. { a.y + b.y } else { b.y };
 
                 ScrollDelta::Lines(point(x, y))
             }
@@ -904,8 +887,28 @@ mod test {
 
     use crate::{
         self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        KeyBinding, Keystroke, Modifiers, ParentElement, Render, ScrollDelta, TestAppContext,
+        Window, div, point, px,
     };
+
+    #[test]
+    fn coalesced_scroll_survives_a_frame_without_movement_on_an_axis() {
+        let deltas = [(0., -30.), (-6., 0.), (0., -4.)];
+        let expected = point(px(-6.), px(-34.));
+
+        let pixels = deltas.map(|(x, y)| ScrollDelta::Pixels(point(px(x), px(y))));
+        let lines = deltas.map(|(x, y)| ScrollDelta::Lines(point(x, y)));
+        for deltas in [pixels, lines] {
+            let total = deltas.into_iter().reduce(ScrollDelta::coalesce).unwrap();
+            assert_eq!(total.pixel_delta(px(1.)), expected);
+
+            let reversed = total.coalesce(match total {
+                ScrollDelta::Pixels(_) => ScrollDelta::Pixels(point(px(0.), px(5.))),
+                ScrollDelta::Lines(_) => ScrollDelta::Lines(point(0., 5.)),
+            });
+            assert_eq!(reversed.pixel_delta(px(1.)), point(px(-6.), px(5.)));
+        }
+    }
 
     struct TestView {
         saw_key_down: bool,

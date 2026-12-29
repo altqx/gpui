@@ -1,6 +1,6 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
     TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
@@ -715,14 +715,40 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line(
+                let truncated = line_wrapper.truncate_wrapped_line(
                     text.clone(),
                     wrap_width,
                     max_lines,
                     &truncation_affix,
                     &runs,
                     truncate_from,
-                )
+                );
+                let max_rows = if truncate_from == TruncateFrom::Middle {
+                    1
+                } else {
+                    max_lines
+                };
+                if matches!(truncated.1, Cow::Owned(_))
+                    && let Some(unclamped) = window
+                        .text_system()
+                        .shape_text(
+                            text.clone(),
+                            font_size,
+                            &runs,
+                            Some(wrap_width),
+                            Some(max_rows.saturating_add(1)),
+                        )
+                        .log_err()
+                    && unclamped
+                        .iter()
+                        .map(|line| line.wrap_boundaries().len() + 1)
+                        .sum::<usize>()
+                        <= max_rows
+                {
+                    (text.clone(), Cow::Borrowed(runs.as_slice()))
+                } else {
+                    truncated
+                }
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -949,7 +975,7 @@ impl TextLayout {
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
-            if position.y > line_bottom {
+            if position.y >= line_bottom {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
@@ -1267,35 +1293,13 @@ impl Element for InteractiveText {
 
                     let text_layout = text_layout.clone();
                     let mouse_down = interactive_state.mouse_down_index.clone();
-                    if let Some(mouse_down_index) = mouse_down.get() {
+                    window.on_mouse_event({
                         let hitbox = hitbox.clone();
-                        let clickable_ranges = mem::take(&mut self.clickable_ranges);
-                        window.on_mouse_event(
-                            move |event: &MouseUpEvent, phase, window: &mut Window, cx| {
-                                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                                    if let Ok(mouse_up_index) =
-                                        text_layout.index_for_position(event.position)
-                                    {
-                                        click_listener(
-                                            &clickable_ranges,
-                                            InteractiveTextClickEvent {
-                                                mouse_down_index,
-                                                mouse_up_index,
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    }
-
-                                    mouse_down.take();
-                                    window.refresh();
-                                }
-                            },
-                        );
-                    } else {
-                        let hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        let text_layout = text_layout.clone();
+                        let mouse_down = mouse_down.clone();
+                        move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
                                 && hitbox.is_hovered(window)
                                 && let Ok(mouse_down_index) =
                                     text_layout.index_for_position(event.position)
@@ -1303,8 +1307,39 @@ impl Element for InteractiveText {
                                 mouse_down.set(Some(mouse_down_index));
                                 window.refresh();
                             }
-                        });
-                    }
+                        }
+                    });
+
+                    window.on_mouse_event({
+                        let hitbox = hitbox.clone();
+                        let clickable_ranges = mem::take(&mut self.clickable_ranges);
+                        let mut captured_index = None;
+                        move |event: &MouseUpEvent, phase, window, cx| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            if phase == DispatchPhase::Capture {
+                                captured_index = mouse_down.take();
+                                if captured_index.is_some() {
+                                    window.refresh();
+                                }
+                            } else if let Some(mouse_down_index) = captured_index.take()
+                                && hitbox.is_hovered(window)
+                                && let Ok(mouse_up_index) =
+                                    text_layout.index_for_position(event.position)
+                            {
+                                click_listener(
+                                    &clickable_ranges,
+                                    InteractiveTextClickEvent {
+                                        mouse_down_index,
+                                        mouse_up_index,
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            }
+                        }
+                    });
                 }
 
                 window.on_mouse_event({
@@ -1350,7 +1385,7 @@ impl Element for InteractiveText {
                             text_layout
                                 .index_for_position(window.mouse_position())
                                 .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                                && window.pointer_is_over(source_bounds)
                                 && pending_mouse_down.get().is_none()
                         }
                     });
@@ -1509,13 +1544,87 @@ mod tests {
                         assert!((actual.x - expected.x).abs() < px(0.1), "{row:?}");
                         assert_eq!(actual.y, expected.y);
                     }
-                    let inside =
-                        layout.position_for_index(start + 1).unwrap() + point(px(1.), px(1.));
-                    assert_eq!(layout.index_for_position(inside), Ok(start + 1));
+                    for inset_y in [px(0.), px(1.)] {
+                        let inside =
+                            layout.position_for_index(start + 1).unwrap() + point(px(1.), inset_y);
+                        assert_eq!(layout.index_for_position(inside), Ok(start + 1));
+                    }
                 }
                 start = end + usize::from(text[end..].starts_with('\n'));
             }
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_clicks_need_a_left_press_and_release_on_the_range(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{Context, InputEvent as _, Modifiers, Render, point, px};
+
+        struct Link {
+            layout: TextLayout,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Link {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("a link");
+                self.layout = text.layout().clone();
+                let clicks = self.clicks.clone();
+                InteractiveText::new("text", text)
+                    .on_click(vec![0..6], move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| Link {
+            layout: TextLayout::default(),
+            clicks: clicks.clone(),
+        });
+        let on_link = view.read_with(cx, |view, _| {
+            view.layout.position_for_index(2).unwrap() + point(px(1.), px(1.))
+        });
+        let outside = view.read_with(cx, |view, _| {
+            view.layout.bounds().bottom_right() + point(px(50.), px(50.))
+        });
+        let press = |position, button| {
+            MouseDownEvent {
+                position,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+        let release = |position, button| {
+            MouseUpEvent {
+                position,
+                button,
+                click_count: 1,
+                modifiers: Modifiers::none(),
+            }
+            .to_platform_input()
+        };
+
+        cx.update(|window, cx| {
+            window.dispatch_event(press(on_link, MouseButton::Left), cx);
+            window.dispatch_event(release(on_link, MouseButton::Left), cx);
+        });
+        assert_eq!(clicks.get(), 1);
+
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            cx.simulate_mouse_down(on_link, button, Modifiers::none());
+            cx.simulate_mouse_up(on_link, button, Modifiers::none());
+        }
+        assert_eq!(clicks.get(), 1);
+
+        cx.simulate_mouse_down(on_link, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(on_link, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+
+        cx.simulate_click(on_link, Modifiers::none());
+        assert_eq!(clicks.get(), 2);
     }
 
     #[test]

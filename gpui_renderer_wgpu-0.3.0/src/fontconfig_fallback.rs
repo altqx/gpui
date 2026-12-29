@@ -160,8 +160,11 @@ mod tests {
 
     #[test]
     fn fallback_families_cover_the_script_in_fontconfig_order() {
-        let test_fonts =
-            CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../gpui/test_fonts")).unwrap();
+        let test_fonts = CString::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../gpui-0.3.0/test_fonts"
+        ))
+        .unwrap();
         // SAFETY: the configuration is created, filled from a valid directory path and
         // destroyed after its last use.
         let families = unsafe {
@@ -187,8 +190,11 @@ mod tests {
 
     #[test]
     fn a_missing_family_matches_an_installed_one() {
-        let test_fonts =
-            CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../gpui/test_fonts")).unwrap();
+        let test_fonts = CString::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../gpui-0.3.0/test_fonts"
+        ))
+        .unwrap();
         // SAFETY: the configuration is created, filled from a valid directory path and
         // destroyed after its last use.
         let (missing, installed) = unsafe {

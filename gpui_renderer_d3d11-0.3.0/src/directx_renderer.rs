@@ -12,8 +12,8 @@ use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
     PaintVideoFrame, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
-    VideoColorMatrix, VideoColorRange, VideoPixelFormat, VideoPlane, VideoSurfaceId,
-    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    VideoPixelFormat, VideoPlane, VideoSurfaceId, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use windows::Win32::Graphics::Direct3D11::{
@@ -339,15 +339,18 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        let disable_direct_composition = self.direct_composition.is_none();
         try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
+            self.handle_device_lost_impl(directx_devices, disable_direct_composition)
                 .context("D3D11Renderer handling device lost")
         })
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
-
+    fn handle_device_lost_impl(
+        &mut self,
+        directx_devices: &DirectXDevices,
+        disable_direct_composition: bool,
+    ) -> Result<()> {
         unsafe {
             #[cfg(debug_assertions)]
             if let Some(devices) = &self.devices {
@@ -425,8 +428,21 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, background_appearance)?;
+        if let Err(error) = self.render(scene, background_appearance) {
+            self.forget_skipped_video_frames(scene);
+            return Err(error);
+        }
         self.present()
+    }
+
+    fn forget_skipped_video_frames(&mut self, scene: &Scene) {
+        for paint in &scene.video_frames {
+            if let Some(entry) = self.video_surfaces.get_mut(&paint.surface_id)
+                && entry.generation != Some(paint.frame.generation)
+            {
+                entry.generation = None;
+            }
+        }
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -537,23 +553,6 @@ impl D3D11Renderer {
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
     /// texture, maps it, and converts BGRA to RGBA.
-    #[cfg(any(feature = "test-support", feature = "headless"))]
-    pub fn render_offscreen(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !self.skip_draws,
-            "render_offscreen unavailable while recovering from a lost device"
-        );
-        self.render(scene, background_appearance)?;
-        if let Some(devices) = &self.devices {
-            unsafe { devices.device_context.Flush() };
-        }
-        Ok(())
-    }
-
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
@@ -1028,7 +1027,7 @@ impl D3D11Renderer {
                 upload.copy_to(targets);
                 entry.generation = Some(frame.generation);
             } else if entry.generation != Some(frame.generation) {
-                let y_rect = if needs_alloc { None } else { frame.dirty_rect };
+                let y_rect = frame.dirty_rect.filter(|_| entry.generation.is_some());
                 if let Some(plane_y) = &frame.planes[0] {
                     upload_video_plane(
                         context,
@@ -1373,44 +1372,7 @@ struct VideoFrameParams {
 impl VideoFrameParams {
     fn from_paint(paint: &PaintVideoFrame) -> Self {
         let frame = &paint.frame;
-        let (kr, kb) = match frame.color_matrix {
-            VideoColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
-            VideoColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
-            VideoColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-        };
-        let kg = 1.0 - kr - kb;
-        let matrix_coeffs = [
-            2.0 * (1.0 - kr),
-            -2.0 * kb * (1.0 - kb) / kg,
-            -2.0 * kr * (1.0 - kr) / kg,
-            2.0 * (1.0 - kb),
-        ];
-
-        let range_params = match (frame.format.is_10bit(), frame.color_range) {
-            (false, VideoColorRange::Limited) => {
-                [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
-            }
-            (false, VideoColorRange::Full) => [0.0, 1.0, 128.0 / 255.0, 1.0],
-            (true, VideoColorRange::Limited) => [
-                64.0 / 1023.0,
-                1023.0 / 876.0,
-                512.0 / 1023.0,
-                1023.0 / 896.0,
-            ],
-            (true, VideoColorRange::Full) => [0.0, 1.0, 512.0 / 1023.0, 1.0],
-        };
-
-        let sample_scale = match frame.format {
-            VideoPixelFormat::Yuv420p8
-            | VideoPixelFormat::Yuv422p8
-            | VideoPixelFormat::Yuv444p8
-            | VideoPixelFormat::Nv12
-            | VideoPixelFormat::Rgba8Premul => 1.0,
-            VideoPixelFormat::Yuv420p10Le
-            | VideoPixelFormat::Yuv422p10Le
-            | VideoPixelFormat::Yuv444p10Le => 65535.0 / 1023.0,
-            VideoPixelFormat::P010Le => 65535.0 / 65472.0,
-        };
+        let color = frame.color_params();
 
         let layout_flags =
             (frame.format.is_biplanar() as u32) | ((frame.format.is_rgba() as u32) << 2);
@@ -1422,9 +1384,9 @@ impl VideoFrameParams {
         Self {
             bounds: to_rect(paint.bounds),
             content_mask: to_rect(paint.content_mask.bounds),
-            range_params,
-            matrix_coeffs,
-            sample_scale,
+            range_params: color.range_params,
+            matrix_coeffs: color.matrix_coeffs,
+            sample_scale: color.sample_scale,
             layout_flags,
             _pad: [0; 2],
         }
@@ -1556,47 +1518,17 @@ fn upload_video_plane(
     plane: &VideoPlane,
     rect: Option<[u32; 4]>,
 ) {
-    let bpp = dxgi_texel_bytes(format);
-    let (rx, ry, rw, rh) = match rect {
-        Some([x, y, w, h]) => {
-            let x = x.min(width);
-            let y = y.min(height);
-            let w = w.min(width - x);
-            let h = h.min(height - y);
-            (x, y, w, h)
-        }
-        None => (0, 0, width, height),
+    let Some(([x, y, w, h], bytes)) =
+        plane.upload_region(width, height, dxgi_texel_bytes(format), rect)
+    else {
+        return;
     };
-    if rw == 0 || rh == 0 {
-        return;
-    }
-    let full_row_bytes = width.saturating_mul(bpp);
-    if plane.stride < full_row_bytes {
-        log::warn!(
-            "Skipping D3D11 video plane upload: stride {} < row_bytes {}",
-            plane.stride,
-            full_row_bytes
-        );
-        return;
-    }
-    let start = ry as usize * plane.stride as usize + rx as usize * bpp as usize;
-    let sub_row_bytes = rw as usize * bpp as usize;
-    let span = (rh as usize - 1) * plane.stride as usize + sub_row_bytes;
-    let end = start + span;
-    if plane.bytes.len() < end {
-        log::warn!(
-            "Skipping D3D11 video plane upload: buffer {} < required {}",
-            plane.bytes.len(),
-            end
-        );
-        return;
-    }
     let dst_box = D3D11_BOX {
-        left: rx,
-        top: ry,
+        left: x,
+        top: y,
         front: 0,
-        right: rx + rw,
-        bottom: ry + rh,
+        right: x + w,
+        bottom: y + h,
         back: 1,
     };
     unsafe {
@@ -1604,7 +1536,7 @@ fn upload_video_plane(
             texture,
             0,
             Some(&dst_box),
-            plane.bytes.as_ptr().add(start) as _,
+            plane.bytes.as_ptr().add(bytes.start) as _,
             plane.stride,
             0,
         );

@@ -35,6 +35,7 @@ struct PriorityQueueState<T> {
     condvar: Condvar,
     receiver_count: AtomicUsize,
     sender_count: AtomicUsize,
+    next_receiver_seed: AtomicUsize,
 }
 
 impl<T> PriorityQueueState<T> {
@@ -214,9 +215,13 @@ impl<T> Clone for PriorityQueueReceiver<T> {
         self.state
             .receiver_count
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let seed = self
+            .state
+            .next_receiver_seed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             state: Arc::clone(&self.state),
-            rand: SmallRng::seed_from_u64(0),
+            rand: SmallRng::seed_from_u64(seed as u64),
             disconnected: self.disconnected,
         }
     }
@@ -258,6 +263,7 @@ impl<T> PriorityQueueReceiver<T> {
             condvar: Condvar::new(),
             receiver_count: AtomicUsize::new(1),
             sender_count: AtomicUsize::new(1),
+            next_receiver_seed: AtomicUsize::new(1),
         };
         let state = Arc::new(state);
 
@@ -507,6 +513,17 @@ mod tests {
         for worker in workers {
             worker.join().expect("worker should exit cleanly");
         }
+    }
+
+    #[test]
+    fn low_priority_is_picked_when_every_pop_uses_a_new_clone() {
+        let (tx, rx) = PriorityQueueReceiver::new();
+        tx.send(Priority::Low, "low").unwrap();
+        let picked_low = (0..100).any(|_| {
+            tx.send(Priority::Medium, "medium").unwrap();
+            rx.clone().try_pop().unwrap() == Some("low")
+        });
+        assert!(picked_low);
     }
 
     #[test]

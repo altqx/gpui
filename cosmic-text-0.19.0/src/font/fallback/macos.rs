@@ -43,15 +43,16 @@ fn forbidden_fallback() -> &'static [&'static str] {
 }
 
 fn han_unification(locale: &str) -> &'static [&'static str] {
-    match locale {
+    let language = locale.split('-').next().unwrap_or(locale);
+    match (language, locale) {
         // Japan
-        "ja" => &["Hiragino Sans"],
+        ("ja", _) => &["Hiragino Sans"],
         // Korea
-        "ko" => &["Apple SD Gothic Neo"],
+        ("ko", _) => &["Apple SD Gothic Neo"],
         // Hong Kong
-        "zh-HK" => &["PingFang HK"],
+        (_, "zh-HK") => &["PingFang HK"],
         // Taiwan
-        "zh-TW" => &["PingFang TC"],
+        (_, "zh-TW") => &["PingFang TC"],
         // Simplified Chinese is the default (also catches "zh-CN" for China)
         _ => &["PingFang SC"],
     }

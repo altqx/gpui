@@ -92,9 +92,8 @@ impl TableInterface {
     }
 
     fn get_index_at(&self, row: i32, column: i32) -> fdo::Result<i32> {
-        self.cell_at(row, column)?.map_or(Ok(-1), |cell| {
-            cell.index_in_parent().map_err(self.0.map_error())
-        })
+        let index = self.0.node.index_at(row, column);
+        Ok(index.map_err(self.0.map_error())?.unwrap_or(-1))
     }
 
     fn get_row_at_index(&self, index: i32) -> fdo::Result<i32> {

@@ -57,12 +57,14 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
 
     fn handle_create_ic(
         &mut self,
-        _client: &mut C,
-        _input_method_id: u16,
+        client: &mut C,
+        input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
-        self.connected = true;
-        self.ic_id = input_context_id;
+        let replaced = std::mem::replace(&mut self.ic_id, input_context_id);
+        if std::mem::replace(&mut self.connected, true) {
+            client.destroy_ic(input_method_id, replaced)?;
+        }
         Ok(())
     }
 

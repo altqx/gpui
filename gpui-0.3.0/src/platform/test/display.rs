@@ -6,7 +6,7 @@ use std::time::Duration;
 pub(crate) struct TestDisplay {
     id: DisplayId,
     uuid: uuid::Uuid,
-    bounds: Bounds<Pixels>,
+    pub(crate) bounds: Bounds<Pixels>,
     pub(crate) refresh_interval: Option<Duration>,
 }
 

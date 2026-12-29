@@ -9,22 +9,13 @@ Run from this directory: `python3 make_test_variable_font.py`.
 """
 
 from fontTools.fontBuilder import FontBuilder
-from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib.tables.TupleVariation import TupleVariation
+
+from make_test_color_font import glyph
 
 UPEM = 1000
 OUT = "GpuiTestVariable.ttf"
 ADVANCE = 900
-
-
-def glyph(contours=()):
-    pen = TTGlyphPen(None)
-    for contour in contours:
-        pen.moveTo(contour[0])
-        for point in contour[1:]:
-            pen.lineTo(point)
-        pen.closePath()
-    return pen.glyph()
 
 
 def bar_deltas(dx):

@@ -162,8 +162,7 @@ impl VisualTestAppContext {
 
     /// Updates the app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut app = self.app.borrow_mut();
-        f(&mut app)
+        self.app.borrow_mut().update(f)
     }
 
     /// Reads from the app state.

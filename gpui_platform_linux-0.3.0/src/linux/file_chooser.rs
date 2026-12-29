@@ -148,14 +148,39 @@ pub(crate) async fn session_save_file(
         .context("no D-Bus session bus")?;
     save_file(&connection, parent_window, options)
         .await
-        .map_err(|error| match error {
-            ashpd::zbus::Error::MethodError(name, ..)
-                if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
-            {
+        .map_err(|error| {
+            if portal_is_missing(&error) {
                 anyhow::anyhow!(super::platform::FILE_PICKER_PORTAL_MISSING)
+            } else {
+                error.into()
             }
-            error => error.into(),
         })
+}
+
+fn portal_is_missing(error: &ashpd::zbus::Error) -> bool {
+    matches!(
+        error,
+        ashpd::zbus::Error::MethodError(name, ..) if matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
+    )
+}
+
+pub(crate) fn file_picker_error(error: ashpd::Error) -> anyhow::Error {
+    let missing = match &error {
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
+            portal_is_missing(error)
+        }
+        _ => false,
+    };
+    if missing {
+        anyhow::anyhow!(super::platform::FILE_PICKER_PORTAL_MISSING)
+    } else {
+        error.into()
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +242,13 @@ mod tests {
         }
     }
 
+    struct PortalWithoutSaveFile;
+
+    #[interface(name = "org.freedesktop.portal.FileChooser", crate = "ashpd::zbus")]
+    impl PortalWithoutSaveFile {
+        async fn open_file(&self) {}
+    }
+
     fn options() -> NewPathPromptOptions {
         let filter = |name: &'static str, patterns: &[&'static str]| PathPromptFilter {
             name: name.into(),
@@ -236,6 +268,17 @@ mod tests {
 
     async fn check_save() -> anyhow::Result<()> {
         let (_bus, address) = TestBus::start()?;
+
+        let server = Builder::address(address.as_str())?
+            .name(PORTAL)?
+            .serve_at(PORTAL_PATH, PortalWithoutSaveFile)?
+            .build()
+            .await?;
+        let client = Builder::address(address.as_str())?.build().await?;
+        let error = save_file(&client, "", options()).await.unwrap_err();
+        assert!(portal_is_missing(&error), "{error}");
+        assert!(server.release_name(PORTAL).await?);
+
         for (choose, options, expected) in [
             (Some(0), options(), Some(Some(0))),
             (Some(1), options(), Some(Some(1))),

@@ -69,6 +69,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -264,6 +265,7 @@ pub struct Globals {
     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    pub xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     pub executor: ForegroundExecutor,
     pub frame_ping: Ping,
 }
@@ -315,10 +317,16 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            xdg_output_manager: globals.bind(&qh, 1..=3, ()).ok(),
             executor,
             qh,
             frame_ping,
         })
+    }
+
+    fn xdg_output(&self, output: &wl_output::WlOutput) -> Option<zxdg_output_v1::ZxdgOutputV1> {
+        let manager = self.xdg_output_manager.as_ref()?;
+        Some(manager.get_xdg_output(output, &self.qh, output.id()))
     }
 }
 
@@ -326,8 +334,11 @@ impl Globals {
 pub struct InProgressOutput {
     name: Option<String>,
     scale: Option<i32>,
-    position: Option<Point<DevicePixels>>,
+    position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
+    transform: Option<wl_output::Transform>,
+    logical_position: Option<Point<Pixels>>,
+    logical_size: Option<Size<Pixels>>,
     subpixel: Option<wl_output::Subpixel>,
     refresh_interval: Option<Duration>,
 }
@@ -339,12 +350,28 @@ impl InProgressOutput {
             Some(Output {
                 name: self.name.clone(),
                 scale,
-                bounds: Bounds::new(position, size),
+                bounds: Bounds::new(
+                    self.logical_position.unwrap_or(position),
+                    self.logical_size
+                        .unwrap_or_else(|| self.estimated_logical_size(size, scale)),
+                ),
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
             })
         } else {
             None
+        }
+    }
+
+    fn estimated_logical_size(&self, mode: Size<DevicePixels>, scale: i32) -> Size<Pixels> {
+        use wl_output::Transform;
+
+        let mode = mode.to_pixels(scale as f32);
+        match self.transform {
+            Some(
+                Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270,
+            ) => size(mode.height, mode.width),
+            _ => mode,
         }
     }
 }
@@ -353,7 +380,7 @@ impl InProgressOutput {
 pub struct Output {
     pub name: Option<String>,
     pub scale: i32,
-    pub bounds: Bounds<DevicePixels>,
+    pub bounds: Bounds<Pixels>,
     pub subpixel: Option<wl_output::Subpixel>,
     pub refresh_interval: Option<Duration>,
 }
@@ -364,6 +391,7 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    seat_global: Option<u32>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -385,6 +413,7 @@ pub(crate) struct WaylandClientState {
     // changed before the next one.
     in_progress_outputs: FxHashMap<ObjectId, InProgressOutput>,
     wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput>,
+    xdg_outputs: FxHashMap<ObjectId, zxdg_output_v1::ZxdgOutputV1>,
     // Registry global names of the outputs, for `global_remove`.
     output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
@@ -430,11 +459,13 @@ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowS
     window: Option<Window>,
     position: Point<Pixels>,
     uri_read_generation: u64,
+    dropped_during_uri_read: bool,
 }
 
 impl<DataOffer, Window> DragState<DataOffer, Window> {
     fn begin_uri_read(&mut self) -> u64 {
         self.invalidate_uri_read();
+        self.dropped_during_uri_read = false;
         self.uri_read_generation
     }
 
@@ -468,6 +499,9 @@ where
     Window: Clone,
 {
     fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
+        if self.dropped_during_uri_read {
+            return None;
+        }
         self.invalidate_uri_read();
         let window = self.window.clone()?;
         let data_offer = self.data_offer.clone()?;
@@ -478,13 +512,13 @@ where
     }
 
     fn handle_drop(&mut self) -> Option<(Window, PlatformInput)> {
+        let Some((window, data_offer)) = self.window.take().zip(self.data_offer.take()) else {
+            self.dropped_during_uri_read = true;
+            return None;
+        };
         self.invalidate_uri_read();
-        let window = self.window.clone()?;
-        let data_offer = self.data_offer.clone()?;
         data_offer.finish();
         data_offer.destroy();
-        self.data_offer = None;
-        self.window = None;
         Some((
             window,
             PlatformInput::FileDrop(FileDropEvent::Submit {
@@ -493,12 +527,18 @@ where
         ))
     }
 
+    fn submit_drop_after_uri_read(&mut self) -> Option<(Window, PlatformInput)> {
+        if self.window.is_none() || !std::mem::take(&mut self.dropped_during_uri_read) {
+            return None;
+        }
+        self.handle_drop()
+    }
+
     fn complete_uri_read(
         &mut self,
         generation: u64,
         data_offer: DataOffer,
         window: Window,
-        position: Point<Pixels>,
         paths: gpui::ExternalPaths,
     ) -> Option<(Window, PlatformInput)> {
         if !self.is_uri_read_current(generation) {
@@ -508,10 +548,12 @@ where
 
         self.data_offer = Some(data_offer);
         self.window = Some(window.clone());
-        self.position = position;
         Some((
             window,
-            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }),
+            PlatformInput::FileDrop(FileDropEvent::Entered {
+                position: self.position,
+                paths,
+            }),
         ))
     }
 }
@@ -601,6 +643,25 @@ impl WaylandClientStatePtr {
     fn report_displays_changed(&self) {
         let common = self.get_client().borrow().common.clone();
         LinuxCommon::report_displays_changed(&common);
+    }
+
+    fn publish_output(&self, id: &ObjectId) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(complete) = state
+            .in_progress_outputs
+            .get(id)
+            .and_then(InProgressOutput::complete)
+        else {
+            return;
+        };
+        state.outputs.insert(id.clone(), complete.clone());
+        let windows = state.windows.values().cloned().collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            window.handle_output_changed(id, &complete);
+        }
+        self.report_displays_changed();
     }
 
     /// Returns the client, or `None` if it was dropped, for example by a switch to headless mode.
@@ -1100,7 +1161,7 @@ impl WaylandConnection {
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
 
-        let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat: Option<(u32, wl_seat::WlSeat)> = None;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1109,13 +1170,14 @@ impl WaylandConnection {
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
                 match &global.interface[..] {
-                    "wl_seat" => {
-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
+                    "wl_seat" if seat.is_none() => {
+                        let bound = globals.registry().bind::<wl_seat::WlSeat, _, _>(
                             global.name,
                             wl_seat_version(global.version)?,
                             &qh,
                             (),
-                        ));
+                        );
+                        seat = Some((global.name, bound));
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1139,7 +1201,7 @@ impl WaylandConnection {
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
+        let (seat_global, seat) = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = common.borrow().background_executor.clone();
         let globals = Globals::new(
@@ -1150,6 +1212,11 @@ impl WaylandConnection {
             frame_ping,
         )
         .context("failed to bind required Wayland globals")?;
+        #[allow(clippy::mutable_key_type)]
+        let xdg_outputs = wl_outputs
+            .iter()
+            .filter_map(|(id, output)| Some((id.clone(), globals.xdg_output(output)?)))
+            .collect();
 
         let data_device = globals
             .data_device_manager
@@ -1169,6 +1236,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            seat_global: Some(seat_global),
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1186,6 +1254,7 @@ impl WaylandConnection {
             in_progress_outputs,
             output_globals,
             wl_outputs,
+            xdg_outputs,
             windows: FxHashMap::default(),
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
@@ -1196,6 +1265,7 @@ impl WaylandConnection {
                 window: None,
                 position: Point::default(),
                 uri_read_generation: 0,
+                dropped_during_uri_read: false,
             },
             external_drag: None,
             click: ClickState {
@@ -1376,7 +1446,7 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.bounds,
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -1738,7 +1808,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 interface,
                 version,
             } => match &interface[..] {
-                "wl_seat" => {
+                "wl_seat" if state.seat_global.is_none() => {
                     let Ok(version) = wl_seat_version(version) else {
                         log::error!("ignoring wl_seat below the required version");
                         return;
@@ -1751,6 +1821,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.seat_global = Some(name);
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -1763,16 +1834,26 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         .in_progress_outputs
                         .insert(output.id(), InProgressOutput::default());
                     state.output_globals.insert(name, output.id());
+                    if let Some(xdg_output) = state.globals.xdg_output(&output) {
+                        state.xdg_outputs.insert(output.id(), xdg_output);
+                    }
                     state.wl_outputs.insert(output.id(), output);
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.seat_global == Some(name) {
+                    state.seat_global = None;
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };
                 let was_complete = state.outputs.remove(&id).is_some();
                 state.in_progress_outputs.remove(&id);
+                if let Some(xdg_output) = state.xdg_outputs.remove(&id) {
+                    xdg_output.destroy();
+                }
                 if let Some(output) = state.wl_outputs.remove(&id)
                     && output.version() >= wl_output::REQ_RELEASE_SINCE
                 {
@@ -1790,6 +1871,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
@@ -1888,8 +1970,17 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             wl_output::Event::Scale { factor } => {
                 in_progress_output.scale = Some(factor);
             }
-            wl_output::Event::Geometry { x, y, subpixel, .. } => {
-                in_progress_output.position = Some(point(DevicePixels(x), DevicePixels(y)));
+            wl_output::Event::Geometry {
+                x,
+                y,
+                subpixel,
+                transform,
+                ..
+            } => {
+                in_progress_output.position = Some(point(px(x as f32), px(y as f32)));
+                if let WEnum::Value(transform) = transform {
+                    in_progress_output.transform = Some(transform);
+                }
                 if let WEnum::Value(subpixel) = subpixel {
                     in_progress_output.subpixel = Some(subpixel);
                 }
@@ -1910,17 +2001,40 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
                 }
             }
             wl_output::Event::Done => {
-                let Some(complete) = in_progress_output.complete() else {
-                    return;
-                };
-                let id = output.id();
-                state.outputs.insert(id.clone(), complete.clone());
-                let windows = state.windows.values().cloned().collect::<Vec<_>>();
                 drop(state);
-                for window in windows {
-                    window.handle_output_changed(&id, &complete);
-                }
-                this.report_displays_changed();
+                this.publish_output(&output.id());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        xdg_output: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        output_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        let Some(in_progress_output) = state.in_progress_outputs.get_mut(output_id) else {
+            return;
+        };
+
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                in_progress_output.logical_position = Some(point(px(x as f32), px(y as f32)));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                in_progress_output.logical_size = Some(size(px(width as f32), px(height as f32)));
+            }
+            zxdg_output_v1::Event::Done if xdg_output.version() < 3 => {
+                drop(state);
+                this.publish_output(output_id);
             }
             _ => {}
         }
@@ -2215,12 +2329,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focus.enter(surface.id());
                 state.enter_token = Some(());
-                drop(state);
-                this.update_keyboard_focus();
+                state.defer_keyboard_focus_update(this.clone());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 state.keyboard_focus.leave(&surface.id());
                 state.enter_token.take();
+                state.modifiers = Modifiers::default();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
                 state.restore_cursor_after_hide();
@@ -2240,8 +2354,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 group,
                 ..
             } => {
-                let focused_window = state.keyboard_focused_window.clone();
-
                 let Some(keymap_state) = state.keymap_state.as_mut() else {
                     return;
                 };
@@ -2258,6 +2370,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 });
                 drop(state);
 
+                this.update_keyboard_focus();
+                let focused_window = client.borrow().keyboard_focused_window.clone();
                 if let Some(focused_window) = focused_window {
                     focused_window.handle_input(input);
                 }
@@ -3035,10 +3149,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 if let Some(data_offer) = data_offer {
+                    state
+                        .data_offers
+                        .retain(|wrapper| wrapper.inner.id() != data_offer.id());
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                        data_offer.destroy();
                         return;
                     };
                     let uri_read_generation = state.drag.begin_uri_read();
+                    state.drag.position = Point::new(x.into(), y.into());
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
@@ -3067,6 +3186,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 Ok(list) => list,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
@@ -3082,7 +3202,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                     }
                                 })
                                 .collect();
-                            let position = Point::new(x.into(), y.into());
 
                             // Prevent dropping text from other programs.
                             if paths.is_empty() {
@@ -3098,12 +3217,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 uri_read_generation,
                                 data_offer,
                                 drag_window,
-                                position,
                                 gpui::ExternalPaths(paths),
                             );
+                            let drop_input = state.drag.submit_drop_after_uri_read();
 
                             drop(state);
-                            if let Some((drag_window, input)) = input {
+                            for (drag_window, input) in input.into_iter().chain(drop_input) {
                                 drag_window.handle_input(input);
                             }
                         })
@@ -3111,11 +3230,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                let position = Point::new(x.into(), y.into());
+                state.drag.position = position;
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
-                let position = Point::new(x.into(), y.into());
-                state.drag.position = position;
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Pending { position });
                 drop(state);
@@ -3405,6 +3524,29 @@ mod tests {
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
     }
 
+    #[test]
+    fn output_bounds_are_logical() {
+        let mut output = InProgressOutput {
+            scale: Some(2),
+            position: Some(point(px(1920.), px(0.))),
+            size: Some(size(DevicePixels(2560), DevicePixels(1440))),
+            transform: Some(wl_output::Transform::_90),
+            ..Default::default()
+        };
+        let bounds = |output: &InProgressOutput| output.complete().unwrap().bounds;
+        assert_eq!(
+            bounds(&output),
+            Bounds::new(point(px(1920.), px(0.)), size(px(720.), px(1280.)))
+        );
+
+        output.logical_position = Some(point(px(1707.), px(0.)));
+        output.logical_size = Some(size(px(960.), px(1707.)));
+        assert_eq!(
+            bounds(&output),
+            Bounds::new(point(px(1707.), px(0.)), size(px(960.), px(1707.)))
+        );
+    }
+
     #[derive(Clone)]
     struct FakeDataOffer {
         name: &'static str,
@@ -3438,6 +3580,7 @@ mod tests {
             window: None,
             position: Point::default(),
             uri_read_generation: 0,
+            dropped_during_uri_read: false,
         }
     }
 
@@ -3451,7 +3594,6 @@ mod tests {
             generation,
             data_offer,
             window,
-            Point::default(),
             gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")])),
         )
     }
@@ -3485,22 +3627,27 @@ mod tests {
     }
 
     #[test]
-    fn drop_then_leave_discards_pending_drag_uri_read() {
+    fn drop_during_uri_read_is_submitted_when_the_read_completes() {
         let mut drag = drag_state();
         let data_offer = FakeDataOffer::new("A");
         let generation = drag.begin_uri_read();
         let mut entered_windows = Vec::new();
 
-        record_entered(drag.handle_drop(), &mut entered_windows);
-        assert_ne!(drag.uri_read_generation, generation);
-        record_entered(drag.handle_leave(), &mut entered_windows);
+        let drop_position = point(px(12.), px(34.));
+        drag.position = drop_position;
+        assert!(drag.handle_drop().is_none());
+        assert!(drag.handle_leave().is_none());
         record_entered(
             complete_drag_uri_read(&mut drag, generation, data_offer.clone(), "window A"),
             &mut entered_windows,
         );
-
-        assert!(entered_windows.is_empty());
-        assert!(!data_offer.finished.get());
+        assert_eq!(entered_windows, ["window A"]);
+        assert!(matches!(
+            drag.submit_drop_after_uri_read(),
+            Some(("window A", PlatformInput::FileDrop(FileDropEvent::Submit { position })))
+                if position == drop_position
+        ));
+        assert!(data_offer.finished.get());
         assert!(data_offer.destroyed.get());
         assert!(drag.data_offer.is_none());
         assert!(drag.window.is_none());

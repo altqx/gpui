@@ -6,7 +6,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -162,9 +162,9 @@ impl WindowsWindowInner {
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
-            WM_DESTROY => self.handle_destroy_msg(),
+            WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, msg),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -193,11 +193,13 @@ impl WindowsWindowInner {
             WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
+            WM_LBUTTONUP => self.handle_mouse_up_msg(MouseButton::Left, wparam, lparam),
+            WM_RBUTTONUP => self.handle_mouse_up_msg(MouseButton::Right, wparam, lparam),
+            WM_MBUTTONUP => self.handle_mouse_up_msg(MouseButton::Middle, wparam, lparam),
             WM_XBUTTONUP => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
+                self.handle_xbutton_msg(handle, wparam, lparam, |this, _, button, lparam| {
+                    this.handle_mouse_up_msg(button, wparam, lparam)
+                })
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
@@ -285,8 +287,7 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+        // Don't resize the renderer or request frames while the window is minimized.
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.state
                 .restore_from_minimized
@@ -294,37 +295,31 @@ impl WindowsWindowInner {
             return Some(0);
         }
 
+        if wparam.0 == SIZE_RESTORED as usize {
+            self.state.update_border_offset();
+        }
+
         let width = lparam.loword().max(1) as i32;
         let height = lparam.hiword().max(1) as i32;
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = self.state.scale_factor.get();
-        let mut should_resize_renderer = false;
         if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
             self.state
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
-        } else {
-            should_resize_renderer = true;
         }
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(new_size, scale_factor);
         Some(0)
     }
 
-    fn handle_size_change(
-        &self,
-        device_size: Size<DevicePixels>,
-        scale_factor: f32,
-        should_resize_renderer: bool,
-    ) {
+    fn handle_size_change(&self, device_size: Size<DevicePixels>, scale_factor: f32) {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer {
-            self.state.renderer.borrow_mut().resize(device_size);
-        }
+        self.state.renderer.borrow_mut().resize(device_size);
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
             self.state.callbacks.resize.set(Some(callback));
@@ -394,8 +389,11 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_destroy_msg(&self) -> Option<isize> {
+    fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
         self.destroyed.set(true);
+        self.dialog_owner.close();
+        // SAFETY: the call only reads its argument, and this thread registered the drop target.
+        unsafe { RevokeDragDrop(handle) }.log_err();
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
         let callback = { self.state.callbacks.close.take() };
@@ -459,11 +457,40 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND, msg: u32) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
+
+        let mut cursor_point = POINT::default();
+        // SAFETY: `cursor_point` outlives the calls and `handle` is the window being handled.
+        let (is_over_window, has_capture) = unsafe {
+            GetCursorPos(&mut cursor_point).log_err();
+            let is_over_window = WindowFromPoint(cursor_point) == handle;
+            ScreenToClient(handle, &mut cursor_point).ok().log_err();
+            (is_over_window, GetCapture() == handle)
+        };
+        if is_over_window && !has_capture && msg == WM_MOUSELEAVE {
+            self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
+            return Some(0);
+        }
+        if !is_over_window
+            && !has_capture
+            && let Some(mut callback) = self.state.callbacks.input.take()
+        {
+            callback(PlatformInput::MouseExited(MouseExitEvent {
+                position: logical_point(
+                    cursor_point.x as f32,
+                    cursor_point.y as f32,
+                    self.state.scale_factor.get(),
+                ),
+                pressed_button: None,
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(callback));
+        }
+
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
@@ -576,11 +603,16 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
+        let any_button = MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+        let held_buttons = MODIFIERKEYS_FLAGS(wparam.loword() as u32) & any_button;
+        if held_buttons.0 == 0 {
+            // SAFETY: the call takes no arguments and only affects this thread's capture.
+            unsafe { ReleaseCapture().log_err() };
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -954,20 +986,21 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
+        let is_fullscreen = self.state.is_fullscreen();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
-        self.state.border_offset.update(handle).log_err();
 
         self.state
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+        let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
+        monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let has_monitor_info = unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool();
+
         if is_maximized {
-            // Get the monitor and its work area at the new DPI
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
-            let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
-            monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+            if has_monitor_info {
                 let work_area = monitor_info.rcWork;
                 let width = work_area.right - work_area.left;
                 let height = work_area.bottom - work_area.top;
@@ -987,15 +1020,14 @@ impl WindowsWindowInner {
                     .context("unable to set maximized window position after dpi has changed")
                     .log_err();
                 }
-
-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
-                // so we manually update the size to ensure proper rendering
-                let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
             }
         } else {
-            // For non-maximized windows, use the suggested RECT from the system
-            let rect = unsafe { &*(lparam.0 as *const RECT) };
+            let rect = if is_fullscreen && has_monitor_info {
+                monitor_info.rcMonitor
+            } else {
+                // SAFETY: the `lparam` of WM_DPICHANGED points to the suggested window rect.
+                unsafe { *(lparam.0 as *const RECT) }
+            };
             let width = rect.right - rect.left;
             let height = rect.bottom - rect.top;
             // this will emit `WM_SIZE` and `WM_MOVE` right here
@@ -1015,11 +1047,25 @@ impl WindowsWindowInner {
                 .log_err();
             }
         }
+        self.state.update_border_offset();
+
+        if is_maximized || is_fullscreen {
+            let mut client_rect = RECT::default();
+            // SAFETY: `client_rect` outlives the call and `handle` is the window being handled.
+            unsafe { GetClientRect(handle, &mut client_rect).log_err() };
+            if client_rect.right > 0 && client_rect.bottom > 0 {
+                let device_size = size(
+                    DevicePixels(client_rect.right),
+                    DevicePixels(client_rect.bottom),
+                );
+                self.handle_size_change(device_size, new_scale_factor);
+            }
+        }
 
         Some(0)
     }
 
-    fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+    pub(crate) fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
             log::error!("No monitor detected!");
@@ -1304,7 +1350,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         if wparam.0 != 0 {
             self.state.click_state.system_update(wparam.0);
-            self.state.border_offset.update(handle).log_err();
+            self.state.update_border_offset();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
             self.system_settings().update(wparam.0);

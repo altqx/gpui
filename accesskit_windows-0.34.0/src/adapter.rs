@@ -19,7 +19,7 @@ use windows::Win32::{
 use crate::{
     context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
     filters::filter,
-    node::{NodeWrapper, PlatformNode},
+    node::{NodeWrapper, PlatformNode, is_selected},
     util::{QueuedEvent, StringBuffer},
     window_handle::WindowHandle,
 };
@@ -136,7 +136,7 @@ impl AdapterChangeHandler<'_> {
             if node.is_container_with_selectable_children() {
                 container = Some(node);
                 for child in node.filtered_children(filter) {
-                    if let Some(true) = child.is_selected() {
+                    if is_selected(&child) {
                         if only_selected_child.is_none() {
                             only_selected_child = Some(child);
                         } else {
@@ -364,7 +364,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
             node,
             string_buffer: &mut buffer,
         };
-        if wrapper.is_selection_item_pattern_supported() {
+        if wrapper.is_selection_item_pattern_supported() && wrapper.is_selected() {
             self.handle_selection_state_change(node, false);
         }
     }
@@ -672,3 +672,86 @@ impl QueuedEvents {
 // so implement Send even though windows-rs doesn't implement it for all
 // contained types. This is safe because we're not using COM threading.
 unsafe impl Send for QueuedEvents {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accesskit::ActionRequest;
+
+    const LIST: LocalNodeId = LocalNodeId(0);
+    const SELECTED: LocalNodeId = LocalNodeId(1);
+    const UNSELECTED: LocalNodeId = LocalNodeId(2);
+
+    struct Ignore;
+
+    impl ActionHandler for Ignore {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn list(rows: &[LocalNodeId]) -> NodeProvider {
+        let mut list = NodeProvider::new(Role::ListBox);
+        list.set_children(rows.to_vec());
+        list
+    }
+
+    fn context_without_window() -> Arc<Context> {
+        let row = |selected| {
+            let mut row = NodeProvider::new(Role::ListBoxOption);
+            row.set_selected(selected);
+            row.set_bounds(accesskit::Rect::new(0.0, 0.0, 10.0, 10.0));
+            row
+        };
+        let tree = Tree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (LIST, list(&[SELECTED, UNSELECTED])),
+                    (SELECTED, row(true)),
+                    (UNSELECTED, row(false)),
+                ],
+                tree: Some(TreeData::new(LIST)),
+                tree_id: TreeId::ROOT,
+                focus: LIST,
+            },
+            false,
+        );
+        let handler = Arc::new(ActionHandlerWrapper::new(Ignore));
+        Context::new(HWND::default().into(), tree, handler, false)
+    }
+
+    #[test]
+    fn only_removing_a_selected_row_changes_the_selection() {
+        for (remaining, changed) in [(SELECTED, false), (UNSELECTED, true)] {
+            let context = context_without_window();
+            let mut handler = AdapterChangeHandler::new(&context);
+            let update = TreeUpdate {
+                nodes: vec![(LIST, list(&[remaining]))],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: LIST,
+            };
+            context
+                .tree
+                .write()
+                .unwrap()
+                .update_and_process_changes(update, &mut handler);
+            assert_eq!(!handler.selection_changed.is_empty(), changed);
+        }
+    }
+
+    #[test]
+    fn bounds_are_unavailable_once_the_window_is_gone() {
+        let context = context_without_window();
+        let row = context
+            .read_tree()
+            .state()
+            .root()
+            .children()
+            .next()
+            .unwrap()
+            .id();
+        let row: IRawElementProviderFragment =
+            context.get_or_create_platform_node(row).into_interface();
+        let error = unsafe { row.BoundingRectangle() }.unwrap_err();
+        assert_eq!(error.code().0 as u32, UIA_E_ELEMENTNOTAVAILABLE);
+    }
+}

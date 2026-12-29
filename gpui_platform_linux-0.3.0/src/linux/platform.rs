@@ -28,7 +28,7 @@ use gpui_util::{ResultExt as _, new_std_command};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use crate::linux::file_chooser::{open_filters, session_save_file};
+use crate::linux::file_chooser::{file_picker_error, open_filters, session_save_file};
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
     select_backend,
@@ -862,11 +862,7 @@ impl Platform for LinuxPlatform {
                 let request = match request.send().await {
                     Ok(request) => request,
                     Err(err) => {
-                        let result = match err {
-                            ashpd::Error::PortalNotFound(_) => anyhow!(FILE_PICKER_PORTAL_MISSING),
-                            err => err.into(),
-                        };
-                        let _ = done_tx.send(Err(result));
+                        let _ = done_tx.send(Err(file_picker_error(err)));
                         return;
                     }
                 };
@@ -900,54 +896,21 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
-
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        self.foreground_executor()
-            .spawn({
-                let directory = directory.to_owned();
-                let suggested_name = suggested_name.map(|s| s.to_owned());
-
-                async move {
-                    let mut request_builder =
-                        ashpd::desktop::file_chooser::SaveFileRequest::default()
-                            .identifier(identifier.await)
-                            .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
-
-                    if let Some(suggested_name) = suggested_name {
-                        request_builder = request_builder.current_name(suggested_name.as_str());
+        {
+            let response = self.prompt_for_new_path_with(NewPathPromptOptions {
+                directory: directory.to_owned(),
+                suggested_name: suggested_name.map(ToOwned::to_owned),
+                ..Default::default()
+            });
+            self.foreground_executor()
+                .spawn(async move {
+                    if let Ok(result) = response.await {
+                        let path = result.map(|response| response.map(|response| response.path));
+                        done_tx.send(path).ok();
                     }
-
-                    let request = match request_builder.send().await {
-                        Ok(request) => request,
-                        Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
-                            return;
-                        }
-                    };
-
-                    let result = match request.response() {
-                        Ok(response) => Ok(response
-                            .uris()
-                            .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
-                    };
-                    let _ = done_tx.send(result);
-                }
-            })
-            .detach();
+                })
+                .detach();
+        }
 
         done_rx
     }
@@ -989,11 +952,11 @@ impl Platform for LinuxPlatform {
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "running on a background thread, so blocking is fine"
-                )]
-                command.status().context("invoking xdg-open").log_err();
+                smol::process::Command::from(command)
+                    .status()
+                    .await
+                    .context("invoking xdg-open")
+                    .log_err();
             })
             .detach();
     }
@@ -1337,11 +1300,11 @@ fn validate_xkb_context(context: xkb::Context) -> anyhow::Result<xkb::Context> {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::State> {
-    let mut locales = Vec::default();
-    if let Some(locale) = env::var_os("LC_CTYPE") {
-        locales.push(locale);
-    }
-    locales.push(OsString::from("C"));
+    let user_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .find(|locale| !locale.is_empty());
+    let locales = user_locale.into_iter().chain([OsString::from("C")]);
     let mut state: Option<xkb::compose::State> = None;
     for locale in locales {
         if let Ok(table) =
@@ -1487,9 +1450,9 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
         (57, _) => 'n',
         (58, _) => 'm',
         (59, false) => ',',
-        (59, true) => '>',
+        (59, true) => '<',
         (60, false) => '.',
-        (60, true) => '<',
+        (60, true) => '>',
         (61, false) => '/',
         (61, true) => '?',
 
@@ -1497,6 +1460,24 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
     };
 
     Some(c)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn guess_ascii_number_row(keycode: Keycode, shift: bool, typed: &str) -> Option<char> {
+    let is_non_latin = typed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '\u{370}'..='\u{1cff}' | '\u{3040}'..='\u{30ff}'));
+    if !is_non_latin {
+        return None;
+    }
+    let index = keycode.raw().checked_sub(10)? as usize;
+    let row = if shift {
+        "!@#$%^&*()_+"
+    } else {
+        "1234567890-="
+    };
+    row.chars().nth(index)
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1612,7 +1593,9 @@ pub(super) fn keystroke_from_xkb(
                 } else {
                     name
                 }
-            } else if let Some(key_en) = guess_ascii(keycode, modifiers.shift) {
+            } else if let Some(key_en) = guess_ascii(keycode, modifiers.shift)
+                .or_else(|| guess_ascii_number_row(keycode, modifiers.shift, &key_utf8))
+            {
                 String::from(key_en)
             } else {
                 name
@@ -1869,6 +1852,56 @@ mod tests {
             error.to_string(),
             "libxkbcommon failed to create an XKB context"
         );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn alt_shortcuts_on_non_latin_layouts_use_the_us_key() {
+        const SHIFT: u32 = 1;
+        const ALT: u32 = 1 << 3;
+        let context = new_xkb_context().unwrap();
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            r#"xkb_keymap {
+                xkb_keycodes {
+                    minimum = 8; maximum = 255;
+                    <AE02> = 11; <AE12> = 21; <AB08> = 59; <AB09> = 60;
+                };
+                xkb_types {
+                    type "TWO_LEVEL" {
+                        modifiers = Shift;
+                        map[Shift] = Level2;
+                    };
+                };
+                xkb_compatibility {};
+                xkb_symbols {
+                    key <AE02> { type = "TWO_LEVEL", [ eacute, 2 ] };
+                    key <AE12> { type = "TWO_LEVEL", [ Thai_chochang, Thai_thonangmontho ] };
+                    key <AB08> { type = "TWO_LEVEL", [ Cyrillic_be, Cyrillic_BE ] };
+                    key <AB09> { type = "TWO_LEVEL", [ Cyrillic_yu, Cyrillic_YU ] };
+                };
+            };"#
+            .to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        for (keycode, mask, expected) in [
+            (59, ALT, ","),
+            (59, ALT | SHIFT, "<"),
+            (60, ALT, "."),
+            (60, ALT | SHIFT, ">"),
+            (21, ALT, "="),
+            (21, ALT | SHIFT, "+"),
+            (11, ALT, "eacute"),
+        ] {
+            let mut state = State::new(&keymap);
+            state.update_mask(mask, 0, 0, 0, 0, 0);
+            let modifiers = modifiers_from_xkb(&state);
+            assert!(modifiers.alt);
+            let keystroke = keystroke_from_xkb(&state, modifiers, Keycode::new(keycode));
+            assert_eq!(keystroke.key, expected, "keycode {keycode}, mask {mask}");
+        }
     }
 
     #[test]

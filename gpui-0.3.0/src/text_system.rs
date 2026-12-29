@@ -5,7 +5,7 @@ mod line;
 mod line_layout;
 mod line_wrapper;
 
-pub use bidi_wrap::{BidiRow, VisualRun};
+pub use bidi_wrap::{BidiRow, VisualRun, is_right_to_left_paragraph};
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
@@ -321,14 +321,6 @@ impl TextSystem {
         self.font_ids_by_font.write().clear();
         self.wrapper_pool.lock().clear();
         self.missing_glyph_reporter.reset();
-        self.font_generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Rounds every glyph advance and horizontal offset to a whole pixel, as Qt does with
-    /// full or medium hinting and on Windows at a device pixel ratio of 1. Off by default.
-    /// Lines laid out before the change are laid out again.
-    pub fn set_whole_pixel_advances(&self, enabled: bool) {
-        self.platform_text_system.set_whole_pixel_advances(enabled);
         self.font_generation.fetch_add(1, Ordering::Release);
     }
 
@@ -895,6 +887,8 @@ impl WindowTextSystem {
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
     /// Subsets of the text can be styled independently with the `runs` parameter.
     /// If `wrap_width` is provided, the line breaks will be adjusted to fit within the given width.
+    /// If `line_clamp` is provided, rows past that many are left out, whether a newline or
+    /// wrapping starts them.
     pub fn shape_text(
         &self,
         text: SharedString,
@@ -907,8 +901,7 @@ impl WindowTextSystem {
         let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
-        let max_wrap_lines = line_clamp;
-        let mut wrapped_lines = 0;
+        let mut row_count = 0;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
@@ -968,9 +961,9 @@ impl WindowTextSystem {
                 font_size,
                 &font_runs,
                 wrap_width,
-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
+                line_clamp.map(|max| max.saturating_sub(row_count)),
             );
-            wrapped_lines += layout.wrap_boundaries.len();
+            row_count += layout.wrap_boundaries.len() + 1;
 
             lines.push(WrappedLine {
                 layout,
@@ -985,6 +978,8 @@ impl WindowTextSystem {
                     runs.next();
                 }
             }
+
+            line_clamp.is_none_or(|max| row_count < max)
         };
 
         let mut split_lines = text.split('\n');
@@ -994,24 +989,12 @@ impl WindowTextSystem {
             && let Some(second_line) = split_lines.next()
         {
             let mut line_start = 0;
-            process_line(
-                SharedString::new(first_line),
-                line_start,
-                line_start + first_line.len(),
-            );
-            line_start += first_line.len() + '\n'.len_utf8();
-            process_line(
-                SharedString::new(second_line),
-                line_start,
-                line_start + second_line.len(),
-            );
-            for line_text in split_lines {
-                line_start += line_text.len() + '\n'.len_utf8();
-                process_line(
-                    SharedString::new(line_text),
-                    line_start,
-                    line_start + line_text.len(),
-                );
+            for line_text in [first_line, second_line].into_iter().chain(split_lines) {
+                let line_end = line_start + line_text.len();
+                if !process_line(SharedString::new(line_text), line_start, line_end) {
+                    break;
+                }
+                line_start = line_end + '\n'.len_utf8();
             }
         } else {
             let end = text.len();
@@ -1740,6 +1723,38 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[cfg(test)]
+mod shape_text_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn line_clamp_counts_newlines_and_wrapped_rows() -> Result<()> {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        for (text, rows_per_line) in [
+            ("one\ntwo\nthree\nfour\nfive", &[1, 1, 1][..]),
+            ("one two three four\nfive\nsix\nseven", &[2, 1][..]),
+            ("one\none two three four five six seven\neight", &[1, 2][..]),
+            ("one\ntwo", &[1, 1][..]),
+        ] {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font(".ZedMono"),
+                ..Default::default()
+            }];
+            let lines =
+                text_system.shape_text(text.into(), px(14.), &runs, Some(px(100.)), Some(3))?;
+            let actual = lines
+                .iter()
+                .map(|line| line.wrap_boundaries().len() + 1)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, rows_per_line, "{text:?}");
+        }
+        Ok(())
     }
 }
 

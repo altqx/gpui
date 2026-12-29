@@ -24,7 +24,7 @@ bitflags::bitflags! {
         const RELAYOUT  = 0b0001;
         /// tab_width changed — lines containing tabs need reshape
         const TAB_SHAPE = 0b0010;
-        /// Text was replaced via set_text/set_rich_text — lines are fresh, just need shape_until_scroll
+        /// Text was replaced via set_text/set_rich_text — lines need shape_until_scroll
         const TEXT_SET  = 0b0100;
         /// Scroll position changed — visible region may have shifted to unshaped lines
         const SCROLL    = 0b1000;
@@ -434,21 +434,17 @@ impl Buffer {
             return false;
         }
 
-        if dirty.contains(DirtyFlags::TEXT_SET) {
-            // Lines were replaced — already fresh, no cache to invalidate.
-        } else {
-            if dirty.contains(DirtyFlags::TAB_SHAPE) {
-                for line in &mut self.lines {
-                    if line.shape_opt().is_some() && line.text().contains('\t') {
-                        line.reset_shaping();
-                    }
+        if dirty.contains(DirtyFlags::TAB_SHAPE) {
+            for line in &mut self.lines {
+                if line.shape_opt().is_some() && line.text().contains('\t') {
+                    line.reset_shaping();
                 }
             }
-            if dirty.contains(DirtyFlags::RELAYOUT) {
-                for line in &mut self.lines {
-                    if line.shape_opt().is_some() {
-                        line.reset_layout();
-                    }
+        }
+        if dirty.contains(DirtyFlags::RELAYOUT) {
+            for line in &mut self.lines {
+                if line.shape_opt().is_some() {
+                    line.reset_layout();
                 }
             }
         }

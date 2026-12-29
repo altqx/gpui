@@ -46,7 +46,29 @@ fn is_table(node: &Node) -> bool {
 }
 
 fn is_table_cell(node: &Node) -> bool {
-    node.data().row_index().is_some() && node.data().column_index().is_some()
+    row_index(node).is_some() && node.data().column_index().is_some()
+}
+
+fn row_index(node: &Node) -> Option<usize> {
+    node.data().row_index().or_else(|| {
+        std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+            .take_while(|ancestor| !is_table(ancestor))
+            .find(|ancestor| ancestor.role() == Role::Row)
+            .and_then(|row| row.data().row_index())
+    })
+}
+
+pub(crate) fn is_selected(node: &Node) -> bool {
+    match node.role() {
+        // https://www.w3.org/TR/core-aam-1.1/#mapping_state-property_table
+        // SelectionItem.IsSelected is set according to the True or False
+        // value of aria-checked for 'radio' and 'menuitemradio' roles.
+        Role::RadioButton | Role::MenuItemRadio => node.toggled() == Some(Toggled::True),
+        // https://www.w3.org/TR/wai-aria-1.1/#aria-selected
+        // SelectionItem.IsSelected is set according to the True or False
+        // value of aria-selected.
+        _ => node.is_selected().unwrap_or(false),
+    }
 }
 
 fn containing_table<'a>(node: &Node<'a>) -> Option<Node<'a>> {
@@ -56,11 +78,11 @@ fn containing_table<'a>(node: &Node<'a>) -> Option<Node<'a>> {
     })
 }
 
-fn table_parts<'a>(
-    table: &Node<'a>,
+fn parts<'a>(
+    container: &Node<'a>,
     is_part: impl Fn(&Node) -> bool,
 ) -> impl Iterator<Item = Node<'a>> {
-    table.filtered_children(move |child| match filter(child) {
+    container.filtered_children(move |child| match filter(child) {
         FilterResult::Include if !is_part(child) => FilterResult::ExcludeNode,
         result => result,
     })
@@ -711,16 +733,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_selected(&self) -> bool {
-        match self.node.role() {
-            // https://www.w3.org/TR/core-aam-1.1/#mapping_state-property_table
-            // SelectionItem.IsSelected is set according to the True or False
-            // value of aria-checked for 'radio' and 'menuitemradio' roles.
-            Role::RadioButton | Role::MenuItemRadio => self.node.toggled() == Some(Toggled::True),
-            // https://www.w3.org/TR/wai-aria-1.1/#aria-selected
-            // SelectionItem.IsSelected is set according to the True or False
-            // value of aria-selected.
-            _ => self.node.is_selected().unwrap_or(false),
-        }
+        is_selected(self.node)
     }
 
     fn position_in_set(&self) -> Option<i32> {
@@ -732,15 +745,14 @@ impl NodeWrapper<'_> {
 
     fn size_of_set(&self) -> Option<i32> {
         self.node
-            .size_of_set_from_container(&filter)
+            .position_in_set()
+            .and(self.node.size_of_set())
+            .or_else(|| self.node.size_of_set_from_container(&filter))
             .and_then(|s| s.try_into().ok())
     }
 
     fn level(&self) -> Option<i32> {
-        self.node
-            .level()
-            .and_then(|level| level.checked_add(1))
-            .and_then(|level| level.try_into().ok())
+        self.node.level().and_then(|level| level.try_into().ok())
     }
 
     fn is_selection_pattern_supported(&self) -> bool {
@@ -793,7 +805,7 @@ impl NodeWrapper<'_> {
     }
 
     fn row_index(&self) -> i32 {
-        to_i32(self.node.data().row_index())
+        to_i32(row_index(self.node))
     }
 
     fn column_index(&self) -> i32 {
@@ -1189,16 +1201,16 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         self.resolve_with_context(|node, context| {
-            let rect = node.bounding_box().map_or(UiaRect::default(), |rect| {
-                let client_top_left = context.client_top_left();
-                UiaRect {
-                    left: rect.x0 + client_top_left.x,
-                    top: rect.y0 + client_top_left.y,
-                    width: rect.width(),
-                    height: rect.height(),
-                }
-            });
-            Ok(rect)
+            let Some(rect) = node.bounding_box() else {
+                return Ok(UiaRect::default());
+            };
+            let client_top_left = context.client_top_left()?;
+            Ok(UiaRect {
+                left: rect.x0 + client_top_left.x,
+                top: rect.y0 + client_top_left.y,
+                width: rect.width(),
+                height: rect.height(),
+            })
         })
     }
 
@@ -1228,7 +1240,7 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 impl IRawElementProviderFragmentRoot_Impl for PlatformNode_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
-            let client_top_left = context.client_top_left();
+            let client_top_left = context.client_top_left()?;
             let point = Point::new(x - client_top_left.x, y - client_top_left.y);
             let point = node.transform().inverse() * point;
             node.node_at_point(point, &filter).map_or_else(
@@ -1427,10 +1439,9 @@ patterns! {
         (UIA_ValueIsReadOnlyPropertyId, IsReadOnly, is_read_only, BOOL)
     ), (
         fn SetValue(&self, value: &PCWSTR) -> Result<()> {
-            self.do_action(|| {
-                let value = unsafe { value.to_string() }.unwrap();
-                (Action::SetValue, Some(ActionData::Value(value.into())))
-            })
+            // SAFETY: UI Automation passes a null-terminated string that lives for the call.
+            let value = unsafe { value.to_string() }.map_err(|_| invalid_arg())?;
+            self.do_action(|| (Action::SetValue, Some(ActionData::Value(value.into()))))
         }
     )),
     (UIA_RangeValuePatternId, IRangeValueProvider, IRangeValueProvider_Impl, is_range_value_pattern_supported, (
@@ -1499,13 +1510,10 @@ patterns! {
     ), (
         fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
             self.resolve_with_context(|node, context| {
-                let selection: Vec<_> = node
-                    .items(&filter)
-                    .filter(|item| item.is_selected() == Some(true))
-                    .map(|item| context.get_or_create_platform_node(item.id()).into_interface::<IRawElementProviderSimple>())
-                    .filter_map(|item| item.cast::<IUnknown>().ok())
-                    .collect();
-                Ok(safe_array_from_com_slice(&selection))
+                let items = parts(&node, |item| {
+                    item.is_item_like() || item.role() == Role::GridCell
+                });
+                Ok(elements(items.filter(is_selected), context))
             })
         }
     )),
@@ -1536,7 +1544,7 @@ patterns! {
 
         fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
             self.resolve_with_context_for_text_pattern(|node, context| {
-                let client_top_left = context.client_top_left();
+                let client_top_left = context.client_top_left()?;
                 let point = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
                 let point = node.transform().inverse() * point;
                 let pos = node.text_position_at_point(point);
@@ -1620,9 +1628,9 @@ patterns! {
                 {
                     return Err(E_INVALIDARG.into());
                 }
-                table_parts(&table, is_table_cell)
+                parts(&table, is_table_cell)
                     .find(|cell| {
-                        to_i32(cell.data().row_index()) == row
+                        to_i32(row_index(cell)) == row
                             && to_i32(cell.data().column_index()) == column
                     })
                     .map(|cell| context.get_or_create_platform_node(cell.id()).into_interface())
@@ -1637,7 +1645,7 @@ patterns! {
 
         fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
             self.resolve_with_context(|table, context| {
-                Ok(elements(table_parts(&table, is_column_header), context))
+                Ok(elements(parts(&table, is_column_header), context))
             })
         },
 
@@ -1670,7 +1678,7 @@ patterns! {
                     return Err(E_FAIL.into());
                 };
                 let column = cell.data().column_index();
-                let headers = table_parts(&table, is_column_header)
+                let headers = parts(&table, is_column_header)
                     .filter(|header| header.data().column_index() == column);
                 Ok(elements(headers, context))
             })

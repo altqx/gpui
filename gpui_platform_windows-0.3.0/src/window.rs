@@ -98,6 +98,7 @@ pub struct WindowsWindowState {
     initial_placement: Cell<Option<WindowOpenStatus>>,
     cloaked_until_first_frame: Cell<bool>,
     hwnd: HWND,
+    file_drag_accepted: Cell<bool>,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
 }
@@ -204,6 +205,7 @@ impl WindowsWindowState {
             hwnd,
             draw_coordinator,
             direct_manipulation,
+            file_drag_accepted: Cell::new(false),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -216,6 +218,15 @@ impl WindowsWindowState {
 
     pub(crate) fn is_maximized(&self) -> bool {
         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
+    }
+
+    pub(crate) fn update_border_offset(&self) {
+        // SAFETY: the calls only read their argument.
+        let is_minimized_or_maximized =
+            unsafe { IsIconic(self.hwnd).as_bool() || IsZoomed(self.hwnd).as_bool() };
+        if !self.is_fullscreen() && !is_minimized_or_maximized {
+            self.border_offset.update(self.hwnd).log_err();
+        }
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
@@ -237,9 +248,14 @@ impl WindowsWindowState {
                 .log_err();
             placement
         };
+        let workspace_offset = workspace_offset(self.hwnd, &placement.rcNormalPosition);
         (
             calculate_client_rect(
-                placement.rcNormalPosition,
+                translate_rect(
+                    placement.rcNormalPosition,
+                    workspace_offset.x,
+                    workspace_offset.y,
+                ),
                 &self.border_offset,
                 self.scale_factor.get(),
             ),
@@ -371,10 +387,12 @@ impl WindowsWindowInner {
             .detach();
     }
 
-    fn toggle_fullscreen(self: &Rc<Self>) {
+    fn toggle_fullscreen(self: &Rc<Self>, target: Option<WindowsDisplay>) {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                let current_display = this.state.display.get();
+                let display = target.unwrap_or(current_display);
                 let StyleAndBounds {
                     style,
                     x,
@@ -382,31 +400,34 @@ impl WindowsWindowInner {
                     cx,
                     cy,
                 } = match this.state.fullscreen.take() {
-                    Some(state) => state,
-                    None => {
-                        let (window_bounds, _) = this.state.calculate_window_bounds();
-                        this.state.fullscreen_restore_bounds.set(window_bounds);
-
+                    Some(state) if display.handle == current_display.handle => state,
+                    restore => {
                         let style =
                             WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
-                        let mut rc = RECT::default();
-                        unsafe { GetWindowRect(this.hwnd, &mut rc) }
-                            .context("failed to get window rect")
-                            .log_err();
-                        let _ = this.state.fullscreen.set(Some(StyleAndBounds {
-                            style,
-                            x: rc.left,
-                            y: rc.top,
-                            cx: rc.right - rc.left,
-                            cy: rc.bottom - rc.top,
-                        }));
+                        let restore = restore.unwrap_or_else(|| {
+                            let (window_bounds, _) = this.state.calculate_window_bounds();
+                            this.state.fullscreen_restore_bounds.set(window_bounds);
+
+                            let mut rc = RECT::default();
+                            unsafe { GetWindowRect(this.hwnd, &mut rc) }
+                                .context("failed to get window rect")
+                                .log_err();
+                            StyleAndBounds {
+                                style,
+                                x: rc.left,
+                                y: rc.top,
+                                cx: rc.right - rc.left,
+                                cy: rc.bottom - rc.top,
+                            }
+                        });
+                        this.state.fullscreen.set(Some(restore));
                         let style = style
                             & !(WS_THICKFRAME
                                 | WS_SYSMENU
                                 | WS_MAXIMIZEBOX
                                 | WS_MINIMIZEBOX
                                 | WS_CAPTION);
-                        let physical_bounds = this.state.display.get().physical_bounds();
+                        let physical_bounds = display.physical_bounds();
                         StyleAndBounds {
                             style,
                             x: physical_bounds.left().0,
@@ -418,18 +439,31 @@ impl WindowsWindowInner {
                 };
                 set_non_rude_hwnd(this.hwnd, !this.state.is_fullscreen());
                 unsafe { set_window_long(this.hwnd, GWL_STYLE, style.0 as isize) };
-                unsafe {
-                    SetWindowPos(
-                        this.hwnd,
-                        None,
-                        x,
-                        y,
-                        cx,
-                        cy,
-                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
-                    )
+                let place = || {
+                    // SAFETY: the call only reads its arguments, and `hwnd` belongs to this thread.
+                    unsafe {
+                        SetWindowPos(
+                            this.hwnd,
+                            None,
+                            x,
+                            y,
+                            cx,
+                            cy,
+                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+                        )
+                    }
+                    .log_err();
+                };
+                let scale_factor = this.state.scale_factor.get();
+                place();
+                if this.state.scale_factor.get() != scale_factor {
+                    place();
                 }
-                .log_err();
+                // SAFETY: the call only reads its arguments.
+                let monitor = unsafe { MonitorFromWindow(this.hwnd, MONITOR_DEFAULTTONEAREST) };
+                if this.state.display.get().handle != monitor {
+                    this.handle_display_change_msg(this.hwnd);
+                }
             })
             .detach();
     }
@@ -444,12 +478,12 @@ impl WindowsWindowInner {
                     .context("failed to set window placement")?;
                 ShowWindowAsync(self.hwnd, SW_MAXIMIZE).ok()?;
             },
-            WindowOpenState::Fullscreen => {
+            WindowOpenState::Fullscreen(display) => {
                 unsafe {
                     SetWindowPlacement(self.hwnd, &open_status.placement)
                         .context("failed to set window placement")?
                 };
-                self.toggle_fullscreen();
+                self.toggle_fullscreen(display);
             }
             WindowOpenState::Windowed => unsafe {
                 SetWindowPlacement(self.hwnd, &open_status.placement)
@@ -566,7 +600,7 @@ impl WindowsWindow {
             let dwexstyle = if params.kind == WindowKind::Dialog {
                 dwstyle |= WS_POPUP | WS_CAPTION;
                 WS_EX_DLGMODALFRAME
-            } else if params.kind == WindowKind::Floating {
+            } else if params.kind == WindowKind::Floating && owner_hwnd.is_some() {
                 WS_EX_TOOLWINDOW
             } else {
                 WS_EX_APPWINDOW
@@ -668,6 +702,16 @@ impl WindowsWindow {
 
         Ok(Self { inner: this })
     }
+
+    fn toggle_fullscreen_to(&self, display: Option<WindowsDisplay>) {
+        // SAFETY: the call only reads its argument.
+        if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
+            self.inner.toggle_fullscreen(display);
+        } else if let Some(mut status) = self.state.initial_placement.take() {
+            status.state = WindowOpenState::Fullscreen(display);
+            self.state.initial_placement.set(Some(status));
+        }
+    }
 }
 
 impl rwh::HasWindowHandle for WindowsWindow {
@@ -709,7 +753,6 @@ impl Drop for WindowsWindow {
                 }
                 let handle = this.hwnd;
                 unsafe {
-                    RevokeDragDrop(handle).log_err();
                     DestroyWindow(handle).log_err();
                 }
             })
@@ -766,7 +809,7 @@ impl PlatformWindow for WindowsWindow {
                         bounds.origin.y.0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
-                        SWP_NOMOVE,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -1087,29 +1130,28 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
-        unsafe {
-            if IsWindowVisible(self.inner.hwnd).as_bool() {
-                let command = if IsZoomed(self.inner.hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
-                };
-                ShowWindowAsync(self.inner.hwnd, command).ok().log_err();
-            } else if let Some(mut status) = self.state.initial_placement.take() {
-                status.state = WindowOpenState::Maximized;
-                self.state.initial_placement.set(Some(status));
-            }
-        }
+        let is_shown_maximized = unsafe {
+            IsWindowVisible(self.inner.hwnd).as_bool() && IsZoomed(self.inner.hwnd).as_bool()
+        };
+        self.set_maximized(!is_shown_maximized);
     }
 
     fn set_maximized(&self, maximized: bool) {
         // SAFETY: `hwnd` is this window's handle, alive while `self` is.
         if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
-            let command = if maximized { SW_MAXIMIZE } else { SW_RESTORE };
             // SAFETY: `hwnd` is this window's handle, alive while `self` is.
-            unsafe { ShowWindowAsync(self.inner.hwnd, command) }
-                .ok()
-                .log_err();
+            let is_minimized = unsafe { IsIconic(self.inner.hwnd).as_bool() };
+            let commands: &[SHOW_WINDOW_CMD] = match (maximized, is_minimized) {
+                (true, _) => &[SW_MAXIMIZE],
+                (false, true) => &[SW_RESTORE, SW_RESTORE],
+                (false, false) => &[SW_RESTORE],
+            };
+            for command in commands {
+                // SAFETY: `hwnd` is this window's handle, alive while `self` is.
+                unsafe { ShowWindowAsync(self.inner.hwnd, *command) }
+                    .ok()
+                    .log_err();
+            }
         } else if let Some(mut status) = self.state.initial_placement.take() {
             status.state = if maximized {
                 WindowOpenState::Maximized
@@ -1121,12 +1163,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
-            self.inner.toggle_fullscreen();
-        } else if let Some(mut status) = self.state.initial_placement.take() {
-            status.state = WindowOpenState::Fullscreen;
-            self.state.initial_placement.set(Some(status));
-        }
+        self.toggle_fullscreen_to(None);
+    }
+
+    fn toggle_fullscreen_on(&self, display: DisplayId) {
+        self.toggle_fullscreen_to(WindowsDisplay::new(display));
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -1409,6 +1450,14 @@ impl WindowsDragDropHandler {
             self.0.state.callbacks.input.set(Some(func));
         }
     }
+
+    fn drop_effect(&self) -> DROPEFFECT {
+        if self.0.state.file_drag_accepted.get() {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        }
+    }
 }
 
 #[allow(non_snake_case)]
@@ -1430,8 +1479,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 tymed: TYMED_HGLOBAL.0 as _,
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
+            self.0.state.file_drag_accepted.set(false);
+            *pdweffect = DROPEFFECT_NONE;
             if idata_obj.QueryGetData(&config as _) == S_OK {
-                *pdweffect = DROPEFFECT_COPY;
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());
                 };
@@ -1446,6 +1496,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     }
                 });
                 ReleaseStgMedium(&mut idata);
+                self.0.state.file_drag_accepted.set(true);
+                *pdweffect = DROPEFFECT_COPY;
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
                     .ok()
@@ -1460,8 +1512,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     paths: ExternalPaths(paths),
                 });
                 self.handle_drag_drop(input);
-            } else {
-                *pdweffect = DROPEFFECT_NONE;
             }
             self.0
                 .drop_target_helper
@@ -1479,7 +1529,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = self.drop_effect();
             self.0
                 .drop_target_helper
                 .DragOver(&cursor_position, *pdweffect)
@@ -1487,6 +1537,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
+        }
+        if !self.0.state.file_drag_accepted.get() {
+            return Ok(());
         }
         let scale_factor = self.0.state.scale_factor.get();
         let input = PlatformInput::FileDrop(FileDropEvent::Pending {
@@ -1505,6 +1558,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         unsafe {
             self.0.drop_target_helper.DragLeave().log_err();
         }
+        if !self.0.state.file_drag_accepted.take() {
+            return Ok(());
+        }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
 
@@ -1521,7 +1577,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = self.drop_effect();
             self.0
                 .drop_target_helper
                 .Drop(idata_obj, &cursor_position, *pdweffect)
@@ -1529,6 +1585,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
+        }
+        if !self.0.state.file_drag_accepted.take() {
+            return Ok(());
         }
         let scale_factor = self.0.state.scale_factor.get();
         let input = PlatformInput::FileDrop(FileDropEvent::Submit {
@@ -1683,7 +1742,7 @@ struct WindowOpenStatus {
 #[derive(Clone, Copy)]
 enum WindowOpenState {
     Maximized,
-    Fullscreen,
+    Fullscreen(Option<WindowsDisplay>),
     Windowed,
 }
 
@@ -1735,9 +1794,6 @@ unsafe extern "system" fn window_procedure(
     }
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
-        if msg == WM_NCDESTROY {
-            inner.dialog_owner.close();
-        }
         inner.handle_msg(hwnd, msg, wparam, lparam)
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1850,6 +1906,39 @@ fn calculate_client_rect(
     }
 }
 
+fn workspace_offset(hwnd: HWND, normal_position: &RECT) -> POINT {
+    // SAFETY: the call only reads its arguments.
+    let style = WINDOW_EX_STYLE(unsafe { get_window_long(hwnd, GWL_EXSTYLE) } as _);
+    if style.contains(WS_EX_TOOLWINDOW) {
+        return POINT::default();
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `normal_position` and `info` outlive the calls, and `info.cbSize` is set.
+    let found = unsafe {
+        let monitor = MonitorFromRect(normal_position, MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(monitor, &mut info)
+    };
+    if !found.as_bool() {
+        return POINT::default();
+    }
+    POINT {
+        x: info.rcWork.left - info.rcMonitor.left,
+        y: info.rcWork.top - info.rcMonitor.top,
+    }
+}
+
+fn translate_rect(rect: RECT, x: i32, y: i32) -> RECT {
+    RECT {
+        left: rect.left + x,
+        top: rect.top + y,
+        right: rect.right + x,
+        bottom: rect.bottom + y,
+    }
+}
+
 fn retrieve_window_placement(
     hwnd: HWND,
     display: WindowsDisplay,
@@ -1869,14 +1958,15 @@ fn retrieve_window_placement(
     } else {
         display.default_bounds()
     };
-    // `bounds` is expressed in logical pixels for `display`, so it must be converted
-    // to device pixels using that display's own scale factor. The window's current
-    // scale factor can't be used here: `CreateWindowExW` was called with
-    // `CW_USEDEFAULT`, so at this point the window may still be sitting on whichever
-    // monitor Windows picked by default, which can have a different DPI than `display`
-    // and would otherwise throw off the physical position (e.g. leaving the window
-    // partially off-screen when moved to a monitor with a different scale factor).
-    let bounds = bounds.to_device_pixels(display.scale_factor());
+    // `CreateWindowExW` was called with `CW_USEDEFAULT`, so the window may still be on a
+    // monitor with a different DPI than `display`. Its own DPI only applies if it stays there.
+    let scale_factor = if keep_default_origin {
+        // SAFETY: the call only reads its argument.
+        unsafe { GetDpiForWindow(hwnd) as f32 / USER_DEFAULT_SCREEN_DPI as f32 }
+    } else {
+        display.scale_factor()
+    };
+    let bounds = bounds.to_device_pixels(scale_factor);
     let mut rect = calculate_window_rect(bounds, border_offset);
     if !fits_display {
         // The default bounds start at the display's top edge, where the title bar goes.
@@ -1893,7 +1983,8 @@ fn retrieve_window_placement(
             bottom: top + rect.bottom - rect.top,
         }
     } else {
-        rect
+        let workspace_offset = workspace_offset(hwnd, &rect);
+        translate_rect(rect, -workspace_offset.x, -workspace_offset.y)
     };
     Ok(placement)
 }
