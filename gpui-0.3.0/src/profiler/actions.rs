@@ -110,7 +110,7 @@ impl ActionStatistics {
                 && let Some(to_replace) = self
                     .longest_runtimes
                     .iter_mut()
-                    .min_by_key(|action| runtime >= action.runtime())
+                    .min_by_key(|action| action.runtime())
             {
                 *to_replace = timing;
             } else {
@@ -210,4 +210,29 @@ pub fn take_action_stats() -> ActionStatistics {
 #[cfg(not(feature = "profiler"))]
 pub fn take_action_stats() -> ActionStatistics {
     ActionStatistics::default()
+}
+
+#[cfg(all(test, feature = "profiler"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_action_replaces_the_fastest_kept_one() {
+        let mut stats = ActionStatistics::new();
+        for (name, millis) in [
+            ("10", 10),
+            ("200", 200),
+            ("300", 300),
+            ("400", 400),
+            ("500", 500),
+            ("350", 350),
+        ] {
+            stats.update_running_action(name, Instant::now() - Duration::from_millis(millis));
+            stats.save_action_timing();
+        }
+
+        let mut kept: Vec<_> = stats.longest_runtimes(false).map(|a| a.name).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["200", "300", "350", "400", "500"]);
+    }
 }

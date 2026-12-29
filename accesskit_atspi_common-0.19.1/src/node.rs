@@ -379,7 +379,8 @@ impl NodeWrapper<'_> {
 
         if state.is_read_only_supported() && state.is_read_only_or_disabled() {
             atspi_state.insert(State::ReadOnly);
-        } else {
+        }
+        if !state.is_disabled() {
             atspi_state.insert(State::Enabled | State::Sensitive);
         }
 
@@ -406,7 +407,9 @@ impl NodeWrapper<'_> {
 
     fn size_of_set(&self) -> Option<String> {
         self.0
-            .size_of_set_from_container(&filter)
+            .position_in_set()
+            .and(self.0.size_of_set())
+            .or_else(|| self.0.size_of_set_from_container(&filter))
             .map(|s| s.to_string())
     }
 
@@ -565,6 +568,7 @@ impl NodeWrapper<'_> {
     ) {
         self.notify_state_changes(adapter, old);
         self.notify_property_changes(adapter, old);
+        self.announce_choice(adapter, old);
         self.notify_bounds_changes(window_bounds, adapter, old);
         self.notify_children_changes(adapter, old);
     }
@@ -631,6 +635,21 @@ impl NodeWrapper<'_> {
                 adapter.emit_object_event(
                     self.id(),
                     ObjectEvent::PropertyChanged(Property::Value(value)),
+                );
+            }
+        }
+    }
+
+    fn announce_choice(&self, adapter: &Adapter, old: &NodeWrapper<'_>) {
+        if self.0.role() != Role::ComboBox || !self.is_focused() || !old.is_focused() {
+            return;
+        }
+        let value = self.combo_box_value();
+        if value != old.combo_box_value() {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                adapter.emit_object_event(
+                    self.id(),
+                    ObjectEvent::Announcement(value, Politeness::Polite),
                 );
             }
         }
@@ -1980,18 +1999,25 @@ mod tests {
     };
 
     #[derive(Clone, Default)]
-    struct StateChanges(Arc<Mutex<Vec<(State, bool)>>>);
+    struct Changes {
+        states: Arc<Mutex<Vec<(State, bool)>>>,
+        announcements: Arc<Mutex<Vec<String>>>,
+    }
 
-    impl AdapterCallback for StateChanges {
+    impl AdapterCallback for Changes {
         fn register_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
         fn unregister_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
         fn emit_event(&self, _: &Adapter, event: Event) {
-            if let Event::Object {
-                event: ObjectEvent::StateChanged(state, value),
-                ..
-            } = event
-            {
-                self.0.lock().unwrap().push((state, value));
+            match event {
+                Event::Object {
+                    event: ObjectEvent::StateChanged(state, value),
+                    ..
+                } => self.states.lock().unwrap().push((state, value)),
+                Event::Object {
+                    event: ObjectEvent::Announcement(message, _),
+                    ..
+                } => self.announcements.lock().unwrap().push(message),
+                _ => {}
             }
         }
     }
@@ -2003,14 +2029,18 @@ mod tests {
     }
 
     fn window_with_list(expanded: Option<bool>) -> TreeUpdate {
-        let mut window = Node::new(Role::Window);
-        window.set_children([LocalNodeId(1)]);
         let mut list = Node::new(Role::ComboBox);
         if let Some(expanded) = expanded {
             list.set_expanded(expanded);
         }
+        window_with(list)
+    }
+
+    fn window_with(control: Node) -> TreeUpdate {
+        let mut window = Node::new(Role::Window);
+        window.set_children([LocalNodeId(1)]);
         TreeUpdate {
-            nodes: vec![(LocalNodeId(0), window), (LocalNodeId(1), list)],
+            nodes: vec![(LocalNodeId(0), window), (LocalNodeId(1), control)],
             tree: Some(Tree::new(LocalNodeId(0))),
             tree_id: TreeId::ROOT,
             focus: LocalNodeId(0),
@@ -2019,7 +2049,7 @@ mod tests {
 
     #[test]
     fn a_list_says_whether_it_is_open_and_when_that_changes() -> crate::Result<()> {
-        let changes = StateChanges::default();
+        let changes = Changes::default();
         let mut adapter = Adapter::new(
             &AppContext::new(None),
             changes.clone(),
@@ -2045,25 +2075,30 @@ mod tests {
         adapter.update(window_with_list(Some(false)));
         assert_eq!(open_state(), (true, false));
 
-        changes.0.lock().unwrap().clear();
+        changes.states.lock().unwrap().clear();
         adapter.update(window_with_list(Some(true)));
         assert_eq!(open_state(), (true, true));
         adapter.update(window_with_list(Some(false)));
         assert_eq!(
-            *changes.0.lock().unwrap(),
+            *changes.states.lock().unwrap(),
             [(State::Expanded, true), (State::Expanded, false)]
         );
         Ok(())
     }
 
     #[test]
-    fn a_drop_down_list_reports_its_value() -> crate::Result<()> {
-        let mut update = window_with_list(None);
-        update.nodes[1].1.set_value("Default");
-        let adapter = Adapter::new(
+    fn a_drop_down_list_reports_its_value_and_when_that_changes() -> crate::Result<()> {
+        let with_value = |value: &str| {
+            let mut update = window_with_list(Some(false));
+            update.nodes[1].1.set_value(value);
+            update.focus = LocalNodeId(1);
+            update
+        };
+        let changes = Changes::default();
+        let mut adapter = Adapter::new(
             &AppContext::new(None),
-            StateChanges::default(),
-            update,
+            changes.clone(),
+            with_value("Default"),
             true,
             WindowBounds::default(),
             NoActions,
@@ -2077,6 +2112,81 @@ mod tests {
             list.attributes()?.get("valuetext").map(String::as_str),
             Some("Default")
         );
+
+        adapter.update(with_value("Signs"));
+        adapter.update(with_value("Signs"));
+        assert_eq!(*changes.announcements.lock().unwrap(), ["Signs"]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_disabled_control_is_reported_as_unavailable() -> crate::Result<()> {
+        let changes = Changes::default();
+        let mut adapter = Adapter::new(
+            &AppContext::new(None),
+            changes.clone(),
+            window_with(Node::new(Role::MenuItem)),
+            true,
+            WindowBounds::default(),
+            NoActions,
+        );
+        let control = adapter
+            .platform_node(adapter.root_id())
+            .child_at_index(0)?
+            .map(|id| adapter.platform_node(id))
+            .unwrap();
+        let mut disabled = Node::new(Role::MenuItem);
+        disabled.set_disabled();
+        adapter.update(window_with(disabled));
+        let state = control.state();
+        assert!(!state.contains(State::Enabled) && !state.contains(State::Sensitive));
+        assert!(
+            changes
+                .states
+                .lock()
+                .unwrap()
+                .contains(&(State::Sensitive, false))
+        );
+
+        let mut read_only = Node::new(Role::MultilineTextInput);
+        read_only.set_read_only();
+        adapter.update(window_with(read_only));
+        let state = control.state();
+        assert!(state.contains(State::ReadOnly));
+        assert!(state.contains(State::Enabled) && state.contains(State::Sensitive));
+        Ok(())
+    }
+
+    #[test]
+    fn an_item_reports_its_own_set_size_before_its_containers() -> crate::Result<()> {
+        for (own_size, reported) in [(Some(5), "5"), (None, "3")] {
+            let mut update = window_with_list(None);
+            update.nodes[0].1.set_size_of_set(3);
+            let item = &mut update.nodes[1].1;
+            item.set_position_in_set(1);
+            if let Some(size) = own_size {
+                item.set_size_of_set(size);
+            }
+            let adapter = Adapter::new(
+                &AppContext::new(None),
+                Changes::default(),
+                update,
+                true,
+                WindowBounds::default(),
+                NoActions,
+            );
+            let item = adapter
+                .platform_node(adapter.root_id())
+                .child_at_index(0)?
+                .map(|id| adapter.platform_node(id))
+                .unwrap();
+            let attributes = item.attributes()?;
+            assert_eq!(attributes.get("posinset").map(String::as_str), Some("2"));
+            assert_eq!(
+                attributes.get("setsize").map(String::as_str),
+                Some(reported)
+            );
+        }
         Ok(())
     }
 }

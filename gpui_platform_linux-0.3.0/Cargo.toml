@@ -54,6 +54,7 @@ wayland = [
     "xkbcommon/wayland",
     "open",
     "gpui/wayland",
+    "uuid/v4",
     "uuid/v5",
 ]
 x11 = [

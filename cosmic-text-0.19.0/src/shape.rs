@@ -999,7 +999,7 @@ impl ShapeSpan {
                                 &mut glyphs,
                                 &font,
                                 &probe_text,
-                                attrs_list,
+                                &AttrsList::new(&attrs),
                                 0,
                                 probe_text.len(),
                                 false,
@@ -1747,11 +1747,13 @@ impl ShapeLine {
 
         let mut total_w: f32 = 0.0;
 
-        let start = if let Some(s) = start_opt {
-            s
-        } else {
-            SpanWordGlyphPos::ZERO
-        };
+        let start = start_opt.unwrap_or_else(|| match spans.first() {
+            Some(span) if rtl != span.level.is_rtl() => SpanWordGlyphPos {
+                word: span.words.len(),
+                ..SpanWordGlyphPos::ZERO
+            },
+            _ => SpanWordGlyphPos::ZERO,
+        });
 
         let span_indices: Vec<usize> = if matches!(direction, LayoutDirection::Forward) {
             (start.span..spans.len()).collect()
@@ -3055,5 +3057,87 @@ impl ShapeLine {
         scratch.visual_lines.append(&mut cached_visual_lines);
         scratch.cached_visual_lines = cached_visual_lines;
         scratch.glyph_sets = cached_glyph_sets;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FeatureTag, FontFeatures};
+
+    const ARABIC: &[u8] = include_bytes!("../../gpui-0.3.0/test_fonts/GpuiTestArabicSubset.ttf");
+    const HEBREW: &[u8] = include_bytes!("../../gpui-0.3.0/test_fonts/GpuiTestHebrewSubset.ttf");
+
+    fn font_system(font: &[u8]) -> FontSystem {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(font.to_vec());
+        FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+
+    #[test]
+    fn a_number_that_starts_a_right_to_left_line_is_laid_out() {
+        let mut font_system = font_system(ARABIC);
+        let attrs = Attrs::new().family(Family::Name("Noto Sans Arabic"));
+        let line = ShapeLine::new(
+            &mut font_system,
+            "2026 \u{646}\u{635}",
+            &AttrsList::new(&attrs),
+            Shaping::Advanced,
+            8,
+        );
+        let one_line = EllipsizeHeightLimit::Lines(1);
+        for (ellipsize, width) in [
+            (Ellipsize::None, None),
+            (Ellipsize::Start(one_line), Some(1000.0)),
+            (Ellipsize::Middle(one_line), Some(1000.0)),
+            (Ellipsize::End(one_line), Some(1000.0)),
+        ] {
+            let mut lines = Vec::new();
+            line.layout_to_buffer(
+                &mut ShapeBuffer::default(),
+                16.0,
+                width,
+                Wrap::None,
+                ellipsize,
+                None,
+                &mut lines,
+                None,
+                Hinting::default(),
+            );
+            let mut glyphs = lines.remove(0).glyphs;
+            glyphs.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let mut left_to_right: Vec<_> = glyphs.iter().map(|glyph| glyph.start).collect();
+            left_to_right.dedup();
+            assert_eq!(left_to_right, [7, 5, 4, 0, 1, 2, 3], "{ellipsize:?}");
+        }
+    }
+
+    #[test]
+    fn each_part_of_a_word_is_shaped_with_its_own_font_features() {
+        let mut font_system = font_system(HEBREW);
+        let plain = Attrs::new().family(Family::Name("Noto Sans Hebrew"));
+        let mut ligatures = FontFeatures::new();
+        ligatures.enable(FeatureTag::DISCRETIONARY_LIGATURES);
+        let ligated = plain.clone().font_features(ligatures);
+        let alef_lamed_twice = "\u{5d0}\u{5dc}\u{5d0}\u{5dc}";
+
+        for (range, expected) in [(0..4, [0, 4, 6]), (4..8, [0, 2, 4])] {
+            let mut attrs_list = AttrsList::new(&plain);
+            attrs_list.add_span(range, &ligated);
+            let line = ShapeLine::new(
+                &mut font_system,
+                alef_lamed_twice,
+                &attrs_list,
+                Shaping::Advanced,
+                8,
+            );
+            let mut starts: Vec<_> = line.spans[0].words[0]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.start)
+                .collect();
+            starts.sort_unstable();
+            assert_eq!(starts, expected);
+        }
     }
 }

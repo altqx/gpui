@@ -38,7 +38,11 @@ impl PromptHandle {
         cx: &mut App,
     ) -> RenderablePromptHandle {
         let mut sender = Some(self.sender);
-        let previous_focus = window.focused(cx);
+        let previous_focus = match &window.prompt {
+            Some(replaced) => replaced.previous_focus.clone(),
+            None => window.focused(cx),
+        };
+        let restored_focus = previous_focus.clone();
         let window_handle = window.window_handle();
         cx.subscribe(&view, move |_: Entity<V>, e: &PromptResponse, cx| {
             if let Some(sender) = sender.take() {
@@ -46,8 +50,8 @@ impl PromptHandle {
                 window_handle
                     .update(cx, |_, window, cx| {
                         window.prompt.take();
-                        if let Some(previous_focus) = &previous_focus {
-                            window.focus(previous_focus, cx);
+                        if let Some(restored_focus) = &restored_focus {
+                            window.focus(restored_focus, cx);
                         }
                     })
                     .ok();
@@ -59,6 +63,7 @@ impl PromptHandle {
 
         RenderablePromptHandle {
             view: Box::new(view),
+            previous_focus,
         }
     }
 }
@@ -66,6 +71,7 @@ impl PromptHandle {
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
     pub(crate) view: Box<dyn PromptViewHandle>,
+    previous_focus: Option<FocusHandle>,
 }
 
 /// Use this function in conjunction with [App::set_prompt_builder] to force
@@ -228,5 +234,44 @@ impl Deref for PromptBuilder {
             Self::Default => &fallback_prompt_renderer,
             Self::Custom(f) => f.as_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Empty, PromptLevel, TestAppContext, fallback_prompt_renderer};
+
+    #[crate::test]
+    fn answering_a_prompt_that_replaced_another_restores_the_window_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        let editor = cx.update(|window, cx| {
+            let editor = cx.focus_handle();
+            window.focus(&editor, cx);
+            editor
+        });
+
+        let _replaced =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "first", None, &["Ok"], cx));
+        let mut answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "second", None, &["Ok"], cx));
+        cx.update(|window, cx| {
+            assert!(!editor.is_focused(window));
+            let prompt = window
+                .prompt
+                .as_ref()
+                .expect("open prompt")
+                .view
+                .any_view()
+                .downcast::<super::FallbackPromptRenderer>()
+                .expect("fallback prompt");
+            prompt.update(cx, |_, cx| cx.emit(super::PromptResponse(0)));
+        });
+
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
+        cx.update(|window, _| {
+            assert!(!window.has_active_prompt());
+            assert!(editor.is_focused(window));
+        });
     }
 }

@@ -1354,6 +1354,8 @@ pub struct VideoFrameData {
     /// The planes in driver memory instead of `planes`. Only windows on the device it came from draw it.
     pub upload: Option<Arc<dyn VideoUpload>>,
     /// Optional sub-rectangle `[x, y, width, height]` to upload in place when reusing an existing GPU texture.
+    /// It covers every change since the generation last painted on the surface. A renderer uploads the whole
+    /// plane when it skipped that generation.
     pub dirty_rect: Option<[u32; 4]>,
 }
 

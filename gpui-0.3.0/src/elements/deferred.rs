@@ -89,12 +89,15 @@ impl Deferred {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use crate::{
         AvailableSpace, Bounds, ContentMask, Context, Entity, Modifiers, MouseButton,
-        StyleRefinement, TestAppContext, Window, anchored, canvas, deferred, div, point,
-        prelude::*, px, size,
+        RetainAllImageCache, StyleRefinement, TestAppContext, Window, anchored, canvas, deferred,
+        div, image_cache, point, prelude::*, px, size,
     };
 
     struct SubscriptionLeaf {
@@ -302,6 +305,53 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    struct ImageCacheView {
+        cache: Entity<RetainAllImageCache>,
+        has_cache: Rc<RefCell<Vec<bool>>>,
+    }
+
+    impl Render for ImageCacheView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let probe = || {
+                let record = {
+                    let has_cache = self.has_cache.clone();
+                    move |window: &Window| {
+                        has_cache
+                            .borrow_mut()
+                            .push(!window.image_cache_stack.is_empty())
+                    }
+                };
+                canvas(
+                    {
+                        let record = record.clone();
+                        move |_, window, _| record(window)
+                    },
+                    move |_, _, window, _| record(window),
+                )
+                .size(px(10.))
+            };
+            div()
+                .child(image_cache(self.cache.clone()).child(probe()))
+                .child(
+                    div()
+                        .image_cache(self.cache.clone())
+                        .child(deferred(probe())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn descendants_prepaint_and_paint_with_the_image_cache(cx: &mut TestAppContext) {
+        let has_cache = Rc::new(RefCell::new(Vec::new()));
+        cx.open_window(size(px(100.), px(100.)), |_, cx| ImageCacheView {
+            cache: RetainAllImageCache::new(cx),
+            has_cache: has_cache.clone(),
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*has_cache.borrow(), [true; 4]);
     }
 
     struct MaskedOverlayView(Rc<Cell<usize>>);

@@ -451,8 +451,12 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 } else {
                     now - state.start
                 };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-                let mut finished = delta > 1.0;
+                let mut delta = if duration.is_zero() {
+                    1.0
+                } else {
+                    elapsed.as_secs_f32() / duration.as_secs_f32()
+                };
+                let mut finished = delta > 1.0 || duration.is_zero();
                 let mut next_step = None;
                 if let Some(steps) = self.animations[animation_ix].steps
                     && !duration.is_zero()
@@ -482,6 +486,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                         delta = 1.0;
                     } else {
                         delta %= 1.0;
+                        done = duration.is_zero();
                     }
                 }
                 (animation_ix, delta, done, next_step)
@@ -1099,6 +1104,25 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(*rendered_deltas.borrow(), [0.0, 0.1, 0.2, 0.2, 0.3]);
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_animations_are_finished_when_mounted(cx: &mut TestAppContext) {
+        let instant = || Animation::new(Duration::ZERO);
+        for (animations, expected) in [
+            (vec![instant()], vec![1.0]),
+            (vec![instant().repeat()], vec![0.0]),
+            (vec![instant(), one_second()], vec![1.0, 0.0]),
+        ] {
+            let hands_off = animations.len() > 1;
+            let (rendered_deltas, window) = open_test_window_with_animations(cx, animations);
+            assert_eq!(
+                simulate_next_frame(&window, cx),
+                usize::from(hands_off),
+                "expected: {expected:?}"
+            );
+            assert_eq!(*rendered_deltas.borrow(), expected);
+        }
     }
 
     #[gpui::test]

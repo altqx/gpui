@@ -54,15 +54,16 @@ const fn forbidden_fallback() -> &'static [&'static str] {
 }
 
 fn han_unification(locale: &str) -> &'static [&'static str] {
-    match locale {
+    let language = locale.split('-').next().unwrap_or(locale);
+    match (language, locale) {
         // Japan
-        "ja" => &["Noto Sans CJK JP"],
+        ("ja", _) => &["Noto Sans CJK JP"],
         // Korea
-        "ko" => &["Noto Sans CJK KR"],
+        ("ko", _) => &["Noto Sans CJK KR"],
         // Hong Kong
-        "zh-HK" => &["Noto Sans CJK HK"],
+        (_, "zh-HK") => &["Noto Sans CJK HK"],
         // Taiwan
-        "zh-TW" => &["Noto Sans CJK TC"],
+        (_, "zh-TW") => &["Noto Sans CJK TC"],
         // Simplified Chinese is the default (also catches "zh-CN" for China)
         _ => &["Noto Sans CJK SC"],
     }
@@ -125,5 +126,24 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
         //TODO: Use han_unification?
         Script::Yi => &["Noto Sans Yi", "Noto Sans CJK SC"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn han_text_uses_the_glyph_forms_of_the_locale_language() {
+        for (locale, family) in [
+            ("ja-JP", "Noto Sans CJK JP"),
+            ("ko-KR", "Noto Sans CJK KR"),
+            ("ko", "Noto Sans CJK KR"),
+            ("kok-IN", "Noto Sans CJK SC"),
+            ("zh-TW", "Noto Sans CJK TC"),
+            ("zh-CN", "Noto Sans CJK SC"),
+        ] {
+            assert_eq!(script_fallback(Script::Han, locale), [family], "{locale}");
+        }
     }
 }

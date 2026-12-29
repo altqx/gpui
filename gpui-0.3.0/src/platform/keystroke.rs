@@ -86,10 +86,14 @@ impl Keystroke {
             .as_ref()
             .filter(|key_char| key_char != &&self.key)
         {
-            let ime_modifiers = Modifiers {
-                control: self.modifiers.control,
-                platform: self.modifiers.platform,
-                ..Default::default()
+            let ime_modifiers = if self.is_numpad_key() {
+                self.modifiers
+            } else {
+                Modifiers {
+                    control: self.modifiers.control,
+                    platform: self.modifiers.platform,
+                    ..Default::default()
+                }
             };
 
             if &target.inner.key == key_char && target.inner.modifiers == ime_modifiers {
@@ -104,12 +108,21 @@ impl Keystroke {
             .filter(|key_char| key_char != &&self.key)
         {
             // On Windows, if key_char is set, then the typed keystroke produced the key_char
-            if &target.inner.key == key_char && target.inner.modifiers == Modifiers::none() {
+            let ime_modifiers = if self.is_numpad_key() {
+                self.modifiers
+            } else {
+                Modifiers::none()
+            };
+            if &target.inner.key == key_char && target.inner.modifiers == ime_modifiers {
                 return true;
             }
         }
 
         target.inner.modifiers == self.modifiers && target.inner.key == self.key
+    }
+
+    fn is_numpad_key(&self) -> bool {
+        self.key.starts_with("numpad")
     }
 
     /// Parses a static keystroke with explicit, platform-independent modifiers.
@@ -816,7 +829,26 @@ fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Keystroke;
+    use super::{KeybindingKeystroke, Keystroke};
+
+    #[test]
+    fn numpad_characters_match_bindings_only_with_the_same_modifiers() {
+        for (typed, binding, matches) in [
+            ("numpad+->+", "+", true),
+            ("alt-numpad+->+", "+", false),
+            ("alt-numpad+->+", "alt-+", true),
+            ("alt-numpad5->5", "5", false),
+            ("alt-numpad5->5", "alt-numpad5", true),
+            ("alt-4->$", "$", true),
+        ] {
+            let target = KeybindingKeystroke::from_keystroke(Keystroke::parse(binding).unwrap());
+            assert_eq!(
+                Keystroke::parse(typed).unwrap().should_match(&target),
+                matches,
+                "{typed} against {binding}"
+            );
+        }
+    }
 
     #[test]
     fn numpad_keys_parse_and_type_their_character() {

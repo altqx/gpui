@@ -115,10 +115,12 @@ pub struct WaylandWindowState {
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     is_resizable: bool,
+    min_size: Option<Size<Pixels>>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
+    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
@@ -367,8 +369,8 @@ fn build_popup_positioner(
     positioner.set_anchor_rect(
         f32::from(anchor_rect.origin.x) as i32,
         f32::from(anchor_rect.origin.y) as i32,
-        f32::from(anchor_rect.size.width) as i32,
-        f32::from(anchor_rect.size.height) as i32,
+        (f32::from(anchor_rect.size.width) as i32).max(1),
+        (f32::from(anchor_rect.size.height) as i32).max(1),
     );
 
     positioner.set_anchor(super::popup::wayland_anchor(options.anchor));
@@ -574,6 +576,7 @@ impl WaylandWindowState {
         surface_state: WaylandSurfaceState,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
+        fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
         client: WaylandClientStatePtr,
         globals: Globals,
         gpu_context: gpui_renderer_wgpu::GpuContext,
@@ -639,9 +642,15 @@ impl WaylandWindowState {
             surface,
             app_id: options.app_id,
             is_resizable: options.is_resizable,
+            min_size: if options.is_resizable {
+                options.window_min_size
+            } else {
+                Some(bounds.size)
+            },
             kde_blur: None,
             background_effects: None,
             viewport,
+            fractional_scale,
             globals,
             outputs: FxHashMap::default(),
             display: None,
@@ -718,6 +727,32 @@ impl WaylandWindowState {
         match self.decorations {
             WindowDecorations::Server => px(0.0),
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
+        }
+    }
+
+    fn send_size_limits(&self) {
+        let Some(toplevel) = self.surface_state.toplevel() else {
+            return;
+        };
+        let min_size = self.min_size.map_or(Size::default(), |size| {
+            inset_by_tiling(
+                Bounds {
+                    origin: Point::default(),
+                    size,
+                },
+                self.inset(),
+                Tiling::default(),
+            )
+            .size
+            .map(|dimension| dimension.max(px(1.0)))
+        });
+        if self.is_resizable {
+            toplevel.set_min_size(
+                f32::from(min_size.width) as i32,
+                f32::from(min_size.height) as i32,
+            );
+        } else {
+            fix_toplevel_size(toplevel, min_size);
         }
     }
 
@@ -931,6 +966,10 @@ impl Drop for WaylandWindow {
             viewport.destroy();
         }
 
+        if let Some(fractional_scale) = &state.fractional_scale {
+            fractional_scale.destroy();
+        }
+
         // The wl_surface itself should always be destroyed last.
         state.surface.destroy();
 
@@ -978,9 +1017,10 @@ impl WaylandWindow {
             target_output.clone(),
         )?;
 
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
-        }
+        let fractional_scale = globals
+            .fractional_scale_manager
+            .as_ref()
+            .map(|manager| manager.get_fractional_scale(&surface, &globals.qh, surface.id()));
 
         let viewport = globals
             .viewporter
@@ -995,6 +1035,7 @@ impl WaylandWindow {
                 surface_state,
                 appearance,
                 viewport,
+                fractional_scale,
                 client,
                 globals,
                 gpu_context,
@@ -1360,7 +1401,9 @@ impl WaylandWindowStatePtr {
                     return;
                 }
             }
-            update_window(self.state.borrow_mut());
+            let state = self.state.borrow_mut();
+            state.send_size_limits();
+            update_window(state);
             self.request_redraw();
         }
     }
@@ -1438,6 +1481,9 @@ impl WaylandWindowStatePtr {
                 false
             }
             xdg_toplevel::Event::Close => {
+                if self.is_blocked() {
+                    return false;
+                }
                 let mut cb = self.callbacks.borrow_mut();
                 if let Some(mut should_close) = cb.should_close.take() {
                     let result = (should_close)();
@@ -1931,18 +1977,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
-        let state = self.borrow();
-        let Some(toplevel) = state
-            .surface_state
-            .toplevel()
-            .filter(|_| state.is_resizable)
-        else {
+        let mut state = self.borrow_mut();
+        if !state.is_resizable || state.surface_state.toplevel().is_none() {
             return;
-        };
-        let (width, height) = size.map_or((0, 0), |size| {
-            (f32::from(size.width) as i32, f32::from(size.height) as i32)
-        });
-        toplevel.set_min_size(width, height);
+        }
+        state.min_size = size;
+        state.send_size_limits();
         state.surface.commit();
     }
 
@@ -1982,10 +2022,9 @@ impl PlatformWindow for WaylandWindow {
         }
         state.window_bounds.size = size;
 
-        if !state.is_resizable
-            && let Some(toplevel) = state.surface_state.toplevel()
-        {
-            fix_toplevel_size(toplevel, size);
+        if !state.is_resizable {
+            state.min_size = Some(size);
+            state.send_size_limits();
         }
 
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
@@ -2027,7 +2066,7 @@ impl PlatformWindow for WaylandWindow {
         Some(Rc::new(WaylandDisplay {
             id,
             name: display.name.clone(),
-            bounds: display.bounds.to_pixels(state.scale),
+            bounds: display.bounds,
             refresh_interval: display.refresh_interval,
         }))
     }
@@ -2177,7 +2216,11 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.fullscreen {
-                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
+                let output = state
+                    .fullscreen_output
+                    .as_ref()
+                    .filter(|output| state.display.is_none() && output.is_alive());
+                toplevel.set_fullscreen(output);
             } else {
                 toplevel.unset_fullscreen();
             }
@@ -2190,13 +2233,17 @@ impl PlatformWindow for WaylandWindow {
             .client
             .try_get_client()
             .and_then(|client| client.borrow().wl_output(display));
+        let Some(output) = output else {
+            self.toggle_fullscreen();
+            return;
+        };
         let mut state = self.borrow_mut();
         let on_target = state.fullscreen
-            && output.as_ref().map(|output| output.id())
-                == state.fullscreen_output.as_ref().map(|output| output.id());
-        if output.is_some() {
-            state.fullscreen_output = output;
-        }
+            && match &state.display {
+                Some((id, _)) => *id == output.id() || state.outputs.contains_key(&output.id()),
+                None => state.fullscreen_output.as_ref() == Some(&output),
+            };
+        state.fullscreen_output = Some(output);
         if let Some(toplevel) = state.surface_state.toplevel() {
             if on_target {
                 toplevel.unset_fullscreen();
@@ -2445,6 +2492,7 @@ impl PlatformWindow for WaylandWindow {
             Some(decoration) => {
                 decoration.set_mode(decorations.to_xdg());
                 state.decorations = decorations;
+                state.send_size_limits();
                 update_window(state);
             }
             None => {
@@ -2454,6 +2502,7 @@ impl PlatformWindow for WaylandWindow {
                     );
                 }
                 state.decorations = WindowDecorations::Client;
+                state.send_size_limits();
                 update_window(state);
             }
         }
@@ -2468,6 +2517,7 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         if Some(inset) != state.client_inset {
             state.client_inset = Some(inset);
+            state.send_size_limits();
             update_window(state);
             self.0.request_redraw();
         }

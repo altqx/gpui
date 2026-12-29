@@ -4,7 +4,7 @@ use gpui::{VideoFrameData, VideoPixelFormat, VideoPlane, VideoUpload, VideoUploa
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 use windows::Win32::Graphics::{
     Direct3D11::{
@@ -177,7 +177,7 @@ struct Pool {
     device: ID3D11Device,
     /// Used on `window_thread` only.
     context: ID3D11DeviceContext,
-    window_thread: ThreadId,
+    window_thread: OnceLock<ThreadId>,
     buffers: Mutex<Buffers>,
 }
 
@@ -192,15 +192,19 @@ impl D3D11VideoUploads {
         Self(Arc::new(Pool {
             device: device.clone(),
             context: context.clone(),
-            window_thread: std::thread::current().id(),
+            window_thread: OnceLock::new(),
             buffers: Mutex::default(),
         }))
     }
 
     pub(crate) fn map_buffers(&self) {
         let Pool {
-            device, context, ..
+            device,
+            context,
+            window_thread,
+            ..
         } = &*self.0;
+        window_thread.get_or_init(|| std::thread::current().id());
         let map = |staging: &Staging| {
             let mapped = staging.map(context, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT);
             mapped.log_err()
@@ -326,7 +330,7 @@ impl VideoUpload for D3D11VideoUpload {
         let Pool {
             device, context, ..
         } = &*self.uploads.0;
-        if std::thread::current().id() != self.uploads.0.window_thread {
+        if self.uploads.0.window_thread.get() != Some(&std::thread::current().id()) {
             return None;
         }
         let shape = self.staging.as_ref()?.shape;
@@ -430,8 +434,11 @@ mod tests {
 
     #[test]
     fn frames_written_on_another_thread_arrive_whole_and_buffers_are_not_shared() {
-        let (device, context) = warp_device();
-        let uploads = D3D11VideoUploads::new(&device, &context);
+        let recovered_on_the_vsync_thread = std::thread::spawn(|| {
+            let (device, context) = warp_device();
+            D3D11VideoUploads::new(&device, &context)
+        });
+        let uploads = recovered_on_the_vsync_thread.join().unwrap();
         let take = || uploads.take(FORMAT, SIZE.0, SIZE.1);
 
         assert!(

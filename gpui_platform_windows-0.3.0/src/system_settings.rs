@@ -10,6 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW,
 };
 
+const WHEEL_PAGESCROLL: u32 = u32::MAX;
+const DEFAULT_WHEEL_SCROLL_LINES: u32 = 3;
+
 /// Windows settings pulled from SystemParametersInfo
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow
 #[derive(Default, Debug, Clone)]
@@ -81,8 +84,11 @@ impl MouseWheelSettings {
             )
         };
 
-        if result.log_err() != None && self.wheel_scroll_lines.get() != value {
-            self.wheel_scroll_lines.set(value);
+        if result.log_err() != None {
+            self.wheel_scroll_lines.set(match value {
+                WHEEL_PAGESCROLL => DEFAULT_WHEEL_SCROLL_LINES,
+                lines => lines,
+            });
         }
     }
 }

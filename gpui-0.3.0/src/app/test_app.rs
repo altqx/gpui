@@ -20,7 +20,7 @@
 //!     });
 //!
 //!     // Check rendered state
-//!     assert_eq!(window.title(), Some("Expected Title"));
+//!     assert_eq!(window.title().as_deref(), Some("Expected Title"));
 //! }
 //! ```
 
@@ -28,8 +28,9 @@ use crate::{
     AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TestPlatform, TestWindow,
+    TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
+    app::{GpuiMode, test_context::test_window},
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -377,12 +378,11 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Get the window title.
     pub fn title(&self) -> Option<String> {
-        let app = self.app.borrow();
-        app.read_window(&self.handle, |_, _cx| {
-            // TODO: expose title through Window API
-            None
-        })
-        .unwrap()
+        self.test_window().0.lock().title.clone()
+    }
+
+    fn test_window(&self) -> TestWindow {
+        test_window(&self.app, self.handle.into())
     }
 
     /// Simulate a keystroke.
@@ -477,14 +477,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Simulate resizing the window.
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
-        let window_id = self.handle.window_id();
-        let mut app = self.app.borrow_mut();
-        if let Some(Some(window)) = app.windows.get_mut(window_id) {
-            if let Some(test_window) = window.platform_window.as_test() {
-                test_window.simulate_resize(size);
-            }
-        }
-        drop(app);
+        self.test_window().simulate_resize(size);
         self.background_executor.run_until_parked();
     }
 
@@ -583,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_scale_factor_change() {
+    fn test_simulated_window_changes_reach_the_window() {
         let mut app = TestApp::new();
         let mut window = app.open_window(|_, _| crate::EmptyView);
         let viewport_size = window.update(|_, window, _| {
@@ -596,7 +589,13 @@ mod tests {
         window.update(|_, window, _| {
             assert_eq!(window.scale_factor(), 1.0);
             assert_eq!(window.viewport_size(), viewport_size);
+            window.set_window_title("Title");
         });
+        assert_eq!(window.title().as_deref(), Some("Title"));
+
+        let resized = crate::size(crate::px(300.), crate::px(200.));
+        window.simulate_resize(resized);
+        window.update(|_, window, _| assert_eq!(window.viewport_size(), resized));
 
         drop(window);
         app.update(|cx| cx.shutdown());

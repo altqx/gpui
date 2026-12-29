@@ -230,8 +230,7 @@ impl ApplicationHandle {
     /// is already inside an update; the app state is a `RefCell` and will panic on a
     /// double borrow.
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let cx = &mut *self.app.borrow_mut();
-        f(cx)
+        self.app.borrow_mut().update(f)
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
@@ -379,7 +378,7 @@ impl Application {
         let this = Rc::downgrade(&self.0);
         self.0.borrow_mut().platform.on_reopen(Box::new(move || {
             if let Some(app) = this.upgrade() {
-                callback(&mut app.borrow_mut());
+                app.borrow_mut().update(&mut callback);
             }
         }));
         self
@@ -1206,12 +1205,13 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.platform.keyboard_mapper();
-                    cx.keyboard_layout_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.keyboard_layout = cx.platform.keyboard_layout();
+                        cx.keyboard_mapper = cx.platform.keyboard_mapper();
+                        cx.keyboard_layout_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1220,10 +1220,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.text_scale_factor_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.text_scale_factor_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1232,10 +1233,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.thermal_state_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.thermal_state_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1244,7 +1246,7 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    app.borrow_mut().displays_changed();
+                    app.borrow_mut().update(|cx| cx.displays_changed());
                 }
             }
         }));
@@ -1253,10 +1255,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_sleep_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.system_sleep_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1265,10 +1268,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_wake_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.system_wake_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1746,7 +1750,11 @@ impl App {
     /// Returns the display containing the window that is currently focused at the platform level.
     pub fn active_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let window_id = self.active_window()?.window_id();
-        let display_id = if let Some(state) = self
+        self.find_display(self.window_display_id(window_id)?)
+    }
+
+    pub(crate) fn window_display_id(&self, window_id: WindowId) -> Option<DisplayId> {
+        if let Some(state) = self
             .window_update_stack
             .iter()
             .rev()
@@ -1755,8 +1763,7 @@ impl App {
             state.display_id
         } else {
             self.windows.get(window_id)?.as_ref()?.display_id()
-        };
-        self.find_display(display_id?)
+        }
     }
 
     pub(crate) fn sync_window_update_display(&mut self, window: &Window) {
@@ -1844,6 +1851,10 @@ impl App {
         self.blocking_windows.push((id, blocked.clone()));
         for id in blocked {
             self.update_window_enabled(id);
+            self.defer(move |cx| {
+                cx.update_window_id(id, |_, window, cx| window.cancel_pointer_press(cx))
+                    .ok();
+            });
         }
     }
 
@@ -2372,7 +2383,7 @@ impl App {
         self.platform
             .on_system_notification_response(Box::new(move |response| {
                 if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
+                    app.borrow_mut().update(|cx| callback(response, cx));
                 }
             }));
     }
@@ -2701,12 +2712,14 @@ impl App {
         // Seed the entity's current window from its creation context so
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
-        if let Some(id) = window {
+        if let Some(id) = window
+            && self.windows.contains_key(id)
+        {
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {
-            if let Some(id) = window {
+            if let Some(id) = window.filter(|id| self.windows.contains_key(*id)) {
                 self.update_window_id(id, {
                     let entity = entity.clone();
                     |_, window, cx| (observer)(entity, &mut Some(window), cx)
@@ -2736,9 +2749,11 @@ impl App {
     }
 
     fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
-        self.current_window_by_entity
-            .entry(entity_id)
-            .or_insert(window);
+        if self.windows.contains_key(window) {
+            self.current_window_by_entity
+                .entry(entity_id)
+                .or_insert(window);
+        }
     }
 
     #[inline(always)]
@@ -3704,11 +3719,21 @@ impl App {
                             {
                                 windows.remove(&window_id);
                             }
-                            if cx.current_window_by_entity.get(&entity_id) == Some(&window_id) {
-                                cx.current_window_by_entity.remove(&entity_id);
-                            }
                         }
                     }
+                    let tracked_entities = &cx.tracked_entities;
+                    cx.current_window_by_entity.retain(|entity_id, current| {
+                        if *current != window_id {
+                            return true;
+                        }
+                        let remaining = tracked_entities
+                            .iter()
+                            .find(|(_, entities)| entities.contains(entity_id));
+                        if let Some((remaining_id, _)) = remaining {
+                            *current = *remaining_id;
+                        }
+                        remaining.is_some()
+                    });
 
                     cx.window_closed_observers.clone().retain(|callback| {
                         callback(cx, window_id);
@@ -3970,6 +3995,8 @@ pub struct AnyDrag {
     /// The cursor style to use while dragging
     pub cursor_style: Option<CursorStyle>,
 
+    pub(crate) source_window: WindowId,
+
     /// Resolves the payload to offer the platform if the drag leaves the window.
     /// Invoked at most once per drag gesture, at promotion time.
     pub external_payload_source: Option<ExternalDragPayloadSource>,
@@ -4103,6 +4130,7 @@ impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
 #[cfg(test)]
 mod test {
     use std::{
+        any::Any,
         cell::{Cell, RefCell},
         ffi::OsString,
         path::PathBuf,
@@ -4113,9 +4141,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
-        WindowOptions,
+        AnyWindowHandle, AppContext, Context, DisplayId, Empty, Entity, FallbackFontClass,
+        IntoElement, MissingGlyph, Render, Subscription, SystemWindowTab,
+        SystemWindowTabController, TestAppContext, Window, WindowId, WindowOptions,
     };
 
     #[gpui::test]
@@ -4374,6 +4402,127 @@ mod test {
         cx.to_async().refresh();
 
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn platform_observers_flush_their_effects(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        let _window = cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        let _subscription = cx.update(|cx| cx.observe_displays(|_, cx| cx.refresh_windows()));
+        cx.run_until_parked();
+        let render_count_before_change = render_count.get();
+
+        cx.simulate_display_added(DisplayId::new(2), None);
+
+        assert_eq!(render_count.get(), render_count_before_change + 1);
+    }
+
+    #[gpui::test]
+    fn observe_new_runs_without_the_window_closed_by_the_creating_update(cx: &mut TestAppContext) {
+        struct Created;
+
+        let had_window = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let had_window = had_window.clone();
+            cx.observe_new::<Created>(move |_, window, _| {
+                had_window.borrow_mut().push(window.is_some());
+            })
+        });
+
+        cx.add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                let _created = cx.new(|_| Created);
+                window.remove_window();
+            })
+            .expect("window exists");
+
+        assert_eq!(had_window.borrow().as_slice(), &[false]);
+    }
+
+    #[derive(Default)]
+    struct WindowRecorder {
+        windows: Vec<WindowId>,
+        subscription: Option<Subscription>,
+    }
+
+    struct RecorderView(Entity<WindowRecorder>);
+
+    impl Render for RecorderView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.read(cx);
+            Empty
+        }
+    }
+
+    #[gpui::test]
+    fn closing_a_window_moves_in_window_callbacks_to_a_live_one(cx: &mut TestAppContext) {
+        fn record_in(
+            recorder: &Entity<WindowRecorder>,
+            source: &Entity<()>,
+            window: AnyWindowHandle,
+            cx: &mut TestAppContext,
+        ) {
+            cx.update_window(window, |_, window, cx| {
+                recorder.update(cx, |this, cx| {
+                    this.subscription =
+                        Some(cx.observe_in(source, window, |this, _, window, _| {
+                            this.windows.push(window.window_handle().window_id());
+                        }));
+                });
+            })
+            .expect("window exists");
+        }
+        fn close(window: AnyWindowHandle, cx: &mut TestAppContext) {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .expect("window exists");
+        }
+
+        let source = cx.new(|_| ());
+        let creator = cx.add_window(|_, _| Empty);
+        let subscribed: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        let undrawn = creator
+            .update(cx, |_, _, cx| cx.new(|_| WindowRecorder::default()))
+            .expect("window exists");
+        record_in(&undrawn, &source, subscribed, cx);
+
+        let drawn = cx.new(|_| WindowRecorder::default());
+        let remaining: AnyWindowHandle = cx.add_window(|_, _| RecorderView(drawn.clone())).into();
+        let last_drawn: AnyWindowHandle = cx.add_window(|_, _| RecorderView(drawn.clone())).into();
+        record_in(&drawn, &source, last_drawn, cx);
+
+        close(creator.into(), cx);
+        close(last_drawn, cx);
+        source.update(cx, |_, cx| cx.notify());
+
+        undrawn.read_with(cx, |this, _| {
+            assert_eq!(this.windows, [subscribed.window_id()]);
+        });
+        drawn.read_with(cx, |this, _| {
+            assert_eq!(this.windows, [remaining.window_id()]);
+        });
+    }
+
+    #[gpui::test]
+    fn on_drop_guard_released_during_an_update_still_runs(cx: &mut TestAppContext) {
+        struct Guarded {
+            guard: Option<Box<dyn Any>>,
+            released: bool,
+        }
+
+        let guarded = cx.new(|cx| Guarded {
+            guard: Some(Box::new(
+                cx.on_drop(|this: &mut Guarded, _| this.released = true),
+            )),
+            released: false,
+        });
+
+        guarded.update(cx, |this, _| this.guard = None);
+        cx.run_until_parked();
+
+        guarded.read_with(cx, |this, _| assert!(this.released));
     }
 
     #[gpui::test]

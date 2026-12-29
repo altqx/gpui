@@ -76,6 +76,9 @@ impl KeyContext {
             .chars()
             .take_while(|c| is_identifier_char(*c))
             .collect::<String>();
+        if key.is_empty() {
+            anyhow::bail!("expected an identifier at '{source}'");
+        }
         source = skip_whitespace(&source[key.len()..]);
         if let Some(suffix) = source.strip_prefix('=') {
             source = skip_whitespace(suffix);
@@ -200,16 +203,19 @@ impl fmt::Display for KeyBindingContextPredicate {
             Self::Identifier(name) => write!(f, "{name}"),
             Self::Equal(left, right) => write!(f, "{left} == {right}"),
             Self::NotEqual(left, right) => write!(f, "{left} != {right}"),
-            Self::Descendant(parent, child) => write!(f, "{parent} > {child}"),
+            Self::Descendant(parent, child) => match child.as_ref() {
+                Self::Descendant(..) => write!(f, "{parent} > ({child})"),
+                _ => write!(f, "{parent} > {child}"),
+            },
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
                 _ => write!(f, "!({pred})"),
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
-                matches!(node, Self::Or(..))
+                matches!(node, Self::Or(..) | Self::Descendant(..))
             }),
             Self::Or(..) => self.fmt_joined(f, " || ", LogicalOperator::Or, |node| {
-                matches!(node, Self::And(..))
+                matches!(node, Self::And(..) | Self::Descendant(..))
             }),
         }
     }
@@ -544,6 +550,10 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+
+        for invalid in ["my.pane", "a && b", "(x)", "foo:bar", "=x"] {
+            assert!(KeyContext::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -874,6 +884,22 @@ mod tests {
             (
                 or(or(ident("a"), and(ident("b"), ident("c"))), ident("d")),
                 "a || (b && c) || d",
+            ),
+            (
+                and(descendant(ident("a"), ident("b")), ident("c")),
+                "(a > b) && c",
+            ),
+            (
+                or(ident("a"), descendant(ident("b"), ident("c"))),
+                "a || (b > c)",
+            ),
+            (
+                descendant(descendant(ident("a"), ident("b")), ident("c")),
+                "a > b > c",
+            ),
+            (
+                descendant(ident("a"), descendant(ident("b"), ident("c"))),
+                "a > (b > c)",
             ),
         ];
 

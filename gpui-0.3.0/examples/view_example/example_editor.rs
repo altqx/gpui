@@ -24,6 +24,7 @@ pub struct Editor {
     pub focus_handle: FocusHandle,
     pub cursor: usize,
     pub cursor_visible: bool,
+    marked_range: Option<Range<usize>>,
     _blink_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -59,6 +60,9 @@ impl Editor {
                 cursor -= 1;
             }
             this.cursor = cursor;
+            this.marked_range = this.marked_range.take().filter(|marked| {
+                content.is_char_boundary(marked.start) && content.is_char_boundary(marked.end)
+            });
             cx.notify();
         });
 
@@ -67,6 +71,7 @@ impl Editor {
             focus_handle,
             cursor: 0,
             cursor_visible: false,
+            marked_range: None,
             _blink_task: Task::ready(()),
             _subscriptions: vec![focus_sub, blur_sub, value_sub],
         }
@@ -80,6 +85,7 @@ impl Editor {
     fn start_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
         self._blink_task = Self::spawn_blink_task(cx);
+        cx.notify();
     }
 
     fn stop_blink(&mut self, cx: &mut Context<Self>) {
@@ -267,12 +273,16 @@ impl EntityInputHandler for Editor {
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        None
+        self.marked_range
+            .as_ref()
+            .map(|marked| range_to_utf16(self.value.read(cx), marked))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marked_range = None;
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -285,6 +295,7 @@ impl EntityInputHandler for Editor {
         let range = range_utf16
             .as_ref()
             .map(|r| range_from_utf16(&content, r))
+            .or(self.marked_range.take())
             .unwrap_or(self.cursor..self.cursor);
 
         let new_content = content[..range.start].to_owned() + new_text + &content[range.end..];
@@ -306,6 +317,8 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         self.replace_text_in_range(range_utf16, new_text, window, cx);
+        self.marked_range =
+            (!new_text.is_empty()).then(|| self.cursor - new_text.len()..self.cursor);
     }
 
     fn bounds_for_range(

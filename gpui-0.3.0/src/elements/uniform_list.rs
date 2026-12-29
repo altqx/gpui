@@ -280,7 +280,12 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let style = self
+            .interactivity
+            .compute_style(global_id, None, window, cx);
+        let item_size = window.with_text_style(style.text_style().cloned(), |window| {
+            self.measure_item(None, window, cx)
+        });
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
@@ -357,7 +362,9 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(None, window, cx);
+        let longest_item_size = window.with_text_style(style.text_style().cloned(), |window| {
+            self.measure_item(None, window, cx)
+        });
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -476,7 +483,8 @@ impl Element for UniformList {
                     let first_visible_element_ix =
                         ((scroll_top - padding.top.to_f64()) / item_height_f64).floor() as usize;
                     let last_visible_element_ix = ((scroll_top
-                        + padded_bounds.size.height.to_f64())
+                        + padded_bounds.size.height.to_f64()
+                        + padding.bottom.to_f64())
                         / item_height_f64)
                         .ceil() as usize;
 
@@ -857,6 +865,47 @@ mod test {
                 assert_eq!(view.visible_range, ix..ix + 10);
             })
         }
+    }
+
+    #[gpui::test]
+    fn test_list_style_applies_to_item_height_and_visible_range(cx: &mut TestAppContext) {
+        use crate::{Context, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
+        use std::ops::Range;
+
+        struct TestView {
+            scroll_handle: UniformListScrollHandle,
+            visible_range: Range<usize>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().line_height(px(10.0)).child(
+                    uniform_list(
+                        "entries",
+                        50,
+                        cx.processor(|this, range: Range<usize>, _window, _cx| {
+                            this.visible_range = range.clone();
+                            range.map(|ix| div().child(format!("Item {ix}"))).collect()
+                        }),
+                    )
+                    .track_scroll(&self.scroll_handle)
+                    .line_height(px(20.0))
+                    .p(px(20.0))
+                    .h(px(100.0)),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| TestView {
+            scroll_handle: UniformListScrollHandle::new(),
+            visible_range: 0..0,
+        });
+
+        view.read_with(cx, |view, _| {
+            let item_size = view.scroll_handle.0.borrow().last_item_size.unwrap();
+            assert_eq!(item_size.contents.height, px(1000.0));
+            assert_eq!(view.visible_range, 0..4);
+        });
     }
 
     #[gpui::test]

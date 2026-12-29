@@ -272,6 +272,9 @@ impl LineLayout {
 
         for run in self.runs.iter() {
             for glyph in run.glyphs.iter() {
+                if glyph.index == prev_index {
+                    continue;
+                }
                 if glyph.position.x >= x {
                     if glyph.position.x - x < x - prev_x {
                         return glyph.index;
@@ -284,15 +287,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -534,9 +533,8 @@ impl WrappedLineLayout {
         &self.wrap_boundaries
     }
 
-    /// The rows of a wrapped paragraph that contains right-to-left text, each broken in logical
-    /// order and laid out in visual order like Qt. `None` when the text has no right-to-left
-    /// characters or was not wrapped.
+    /// The rows of a paragraph that contains right-to-left text, each broken in logical order and
+    /// laid out in visual order like Qt. `None` when the text has no right-to-left characters.
     pub fn bidi_rows(&self) -> Option<&[BidiRow]> {
         self.bidi_rows.as_deref()
     }
@@ -910,6 +908,14 @@ impl LineLayoutCache {
                     );
                     (unwrapped_layout, wrap_boundaries, None)
                 }
+                None if bidi_wrap::has_right_to_left(&text) => {
+                    let row = bidi_wrap::single_row(&text, &unwrapped_layout);
+                    (
+                        unwrapped_layout,
+                        SmallVec::new(),
+                        Some([row].into_iter().collect()),
+                    )
+                }
                 None => (unwrapped_layout, SmallVec::new(), None),
             };
             let layout = Arc::new(WrappedLineLayout {
@@ -1187,6 +1193,92 @@ mod tests {
             index,
             is_emoji: false,
         }
+    }
+
+    fn layout_of(glyphs: Vec<ShapedGlyph>, width: f32, len: usize) -> LineLayout {
+        LineLayout {
+            font_size: px(16.),
+            width: px(width),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len,
+        }
+    }
+
+    #[test]
+    fn closest_index_splits_the_last_character_at_its_middle() {
+        let two_letters = layout_of(vec![glyph_at(0., 0), glyph_at(10., 1)], 20., 2);
+        let multi_byte = layout_of(vec![glyph_at(0., 0)], 10., 3);
+        let letter_and_mark = layout_of(vec![glyph_at(0., 0), glyph_at(4., 0)], 10., 4);
+        for (layout, x, expected) in [
+            (&two_letters, 11., 1),
+            (&two_letters, 16., 2),
+            (&two_letters, 25., 2),
+            (&multi_byte, 2., 0),
+            (&multi_byte, 8., 3),
+            (&letter_and_mark, 4.5, 0),
+            (&letter_and_mark, 5.5, 4),
+        ] {
+            assert_eq!(layout.closest_index_for_x(px(x)), expected, "x = {x}");
+        }
+    }
+
+    #[test]
+    fn right_to_left_rows_treat_a_letter_and_its_dots_as_one() {
+        let text = "ب ب";
+        let layout = layout_of(
+            vec![
+                glyph_at(0., 3),
+                glyph_at(4., 3),
+                glyph_at(10., 2),
+                glyph_at(15., 0),
+                glyph_at(19., 0),
+            ],
+            25.,
+            text.len(),
+        );
+        let wrapped = bidi_wrap::wrap(text, &layout, px(12.), None);
+        assert_eq!(wrapped.rows.len(), 2);
+        for row in [&wrapped.rows[1], &bidi_wrap::single_row(text, &layout)] {
+            assert_eq!(row.x_for_index(3), px(10.));
+            assert_eq!(row.x_for_index(text.len()), px(0.));
+            assert_eq!(row.index_for_x(px(2.5), true), Ok(text.len()));
+        }
+    }
+
+    #[test]
+    fn a_wrapped_right_to_left_row_gives_its_trailing_space_no_width() {
+        let text = "אב גד";
+        let layout = layout_of(
+            vec![
+                glyph_at(0., 7),
+                glyph_at(10., 5),
+                glyph_at(20., 4),
+                glyph_at(30., 2),
+                glyph_at(40., 0),
+            ],
+            50.,
+            text.len(),
+        );
+        let wrapped = bidi_wrap::wrap(text, &layout, px(20.), None);
+        assert_eq!(wrapped.layout.width, px(40.));
+        assert_eq!(
+            wrapped.wrap_boundaries.as_slice(),
+            [WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 2
+            }]
+        );
+        let first = &wrapped.rows[0];
+        assert_eq!(first.range, 0..5);
+        for (index, x) in [(0, 20.), (2, 10.), (4, 0.), (5, 0.)] {
+            assert_eq!(first.x_for_index(index), px(x), "index {index}");
+        }
+        assert_eq!(first.index_for_x(px(5.), false), Ok(2));
     }
 
     #[test]

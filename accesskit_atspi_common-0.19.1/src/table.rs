@@ -16,8 +16,27 @@ pub(crate) fn is_table_cell(node: &Node) -> bool {
 }
 
 fn position(node: &Node) -> Option<(i32, i32)> {
-    let data = node.data();
-    Some((to_i32(data.row_index()?), to_i32(data.column_index()?)))
+    let column = node.data().column_index()?;
+    Some((to_i32(row_index(node)?), to_i32(column)))
+}
+
+fn row_index(node: &Node) -> Option<usize> {
+    node.data()
+        .row_index()
+        .or_else(|| containing_row(node)?.data().row_index())
+}
+
+fn containing_row<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .take_while(|ancestor| !is_table(ancestor))
+        .find(|ancestor| ancestor.role() == Role::Row)
+}
+
+fn is_in_selected_row(cell: &Node) -> bool {
+    containing_row(cell)
+        .and_then(|row| row.is_selected())
+        .or(cell.is_selected())
+        == Some(true)
 }
 
 fn containing_table<'a>(node: &Node<'a>) -> Option<Node<'a>> {
@@ -36,6 +55,15 @@ fn cells<'a>(table: &Node<'a>) -> impl Iterator<Item = (Node<'a>, (i32, i32))> {
         .filter_map(|cell| position(&cell).map(|position| (cell, position)))
 }
 
+fn children_without_rows<'a>(table: &Node<'a>) -> impl Iterator<Item = Node<'a>> {
+    table.filtered_children(|child| match filter(child) {
+        FilterResult::Include if matches!(child.role(), Role::Row | Role::RowGroup) => {
+            FilterResult::ExcludeNode
+        }
+        result => result,
+    })
+}
+
 fn column_header<'a>(table: &Node<'a>, column: i32) -> Option<Node<'a>> {
     table
         .filtered_children(|child| match filter(child) {
@@ -49,7 +77,7 @@ fn column_header<'a>(table: &Node<'a>, column: i32) -> Option<Node<'a>> {
 
 fn selected_rows(table: &Node) -> Vec<i32> {
     let mut rows: Vec<i32> = cells(table)
-        .filter(|(cell, _)| cell.is_selected() == Some(true))
+        .filter(|(cell, _)| is_in_selected_row(cell))
         .map(|(_, (row, _))| row)
         .collect();
     rows.sort_unstable();
@@ -94,14 +122,23 @@ impl PlatformNode {
         })
     }
 
-    /// The child of this table at `index`, if that child is a cell.
+    /// The child of this table at `index`, if that child is a cell. Cells inside
+    /// of rows count as children of the table, and their rows don't.
     pub fn cell_at_index(&self, index: i32) -> Result<Option<NodeId>> {
         self.resolve_table(|table| {
             Ok(usize::try_from(index)
                 .ok()
-                .and_then(|index| table.filtered_children(&filter).nth(index))
+                .and_then(|index| children_without_rows(&table).nth(index))
                 .filter(|child| position(child).is_some())
                 .map(|cell| cell.id()))
+        })
+    }
+
+    pub fn index_at(&self, row: i32, column: i32) -> Result<Option<i32>> {
+        self.resolve_table(|table| {
+            Ok(children_without_rows(&table)
+                .position(|child| position(&child) == Some((row, column)))
+                .map(to_i32))
         })
     }
 
@@ -183,6 +220,13 @@ mod tests {
         let mut table = Node::new(Role::Table);
         table.set_row_count(500);
         table.set_column_count(2);
+        let cell_in_row = LocalNodeId(100);
+        let mut cell_without_row = Node::new(Role::Cell);
+        cell_without_row.set_column_index(1);
+        let mut row = Node::new(Role::Row);
+        row.set_row_index(44);
+        row.set_selected(true);
+        row.set_children([cell_in_row]);
         let children = [
             header("Start", 0),
             header("Text", 1),
@@ -190,10 +234,12 @@ mod tests {
             cell(41, 1, false),
             cell(42, 0, true),
             cell(42, 1, true),
+            row,
         ];
         let ids = (1..).map(LocalNodeId).take(children.len());
         table.set_children(ids.clone().collect::<Vec<_>>());
         let mut nodes: Vec<_> = ids.zip(children).collect();
+        nodes.push((cell_in_row, cell_without_row));
         nodes.push((LocalNodeId(0), table));
         let update = TreeUpdate {
             nodes,
@@ -217,11 +263,12 @@ mod tests {
         assert_eq!((table.row_count()?, table.column_count()?), (500, 2));
         assert_eq!(table.cell_at(42, 1)?, Some(child(5)?));
         assert_eq!(table.cell_at_index(5)?, Some(child(5)?));
+        assert_eq!(table.index_at(42, 1)?, Some(5));
         for (row, column) in [(43, 1), (42, 2), (-1, 0)] {
             assert_eq!(table.cell_at(row, column)?, None);
         }
         assert_eq!(table.cell_at_index(0)?, None);
-        assert_eq!(table.selected_rows()?, [42]);
+        assert_eq!(table.selected_rows()?, [42, 44]);
 
         let cell = table.relative(child(5)?);
         assert!(cell.interfaces()?.contains(Interface::TableCell));
@@ -231,6 +278,16 @@ mod tests {
             ((42, 1), (1, 1))
         );
         assert_eq!(cell.cell_column_header()?, Some(child(1)?));
+
+        let cell = table.relative(table.cell_at(44, 1)?.unwrap());
+        assert_eq!(
+            cell.id(),
+            table.relative(child(6)?).child_at_index(0)?.unwrap()
+        );
+        assert!(cell.interfaces()?.contains(Interface::TableCell));
+        assert_eq!(cell.cell_position()?, (44, 1));
+        assert_eq!(table.index_at(44, 1)?, Some(6));
+        assert_eq!(table.cell_at_index(6)?, Some(cell.id()));
 
         let header = table.relative(child(1)?);
         assert!(!header.interfaces()?.contains(Interface::TableCell));

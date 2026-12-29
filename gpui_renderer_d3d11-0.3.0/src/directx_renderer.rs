@@ -339,15 +339,18 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        let disable_direct_composition = self.direct_composition.is_none();
         try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
+            self.handle_device_lost_impl(directx_devices, disable_direct_composition)
                 .context("D3D11Renderer handling device lost")
         })
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
-
+    fn handle_device_lost_impl(
+        &mut self,
+        directx_devices: &DirectXDevices,
+        disable_direct_composition: bool,
+    ) -> Result<()> {
         unsafe {
             #[cfg(debug_assertions)]
             if let Some(devices) = &self.devices {
@@ -425,8 +428,21 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, background_appearance)?;
+        if let Err(error) = self.render(scene, background_appearance) {
+            self.forget_skipped_video_frames(scene);
+            return Err(error);
+        }
         self.present()
+    }
+
+    fn forget_skipped_video_frames(&mut self, scene: &Scene) {
+        for paint in &scene.video_frames {
+            if let Some(entry) = self.video_surfaces.get_mut(&paint.surface_id)
+                && entry.generation != Some(paint.frame.generation)
+            {
+                entry.generation = None;
+            }
+        }
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -1028,7 +1044,7 @@ impl D3D11Renderer {
                 upload.copy_to(targets);
                 entry.generation = Some(frame.generation);
             } else if entry.generation != Some(frame.generation) {
-                let y_rect = if needs_alloc { None } else { frame.dirty_rect };
+                let y_rect = frame.dirty_rect.filter(|_| entry.generation.is_some());
                 if let Some(plane_y) = &frame.planes[0] {
                     upload_video_plane(
                         context,

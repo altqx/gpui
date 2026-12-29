@@ -5,7 +5,7 @@ pub use binding::*;
 pub use context::*;
 
 use crate::{Action, AsKeystroke, Keystroke, Unbind, is_no_action, is_unbind};
-use gpui_util::collections::{FxHashSet, TypeIdHashMap};
+use gpui_util::collections::TypeIdHashMap;
 use smallvec::SmallVec;
 
 /// An opaque identifier of which version of the keymap is currently active.
@@ -196,7 +196,7 @@ impl Keymap {
         keymap_bindings: impl IntoIterator<Item = (usize, &'a KeyBinding)>,
     ) -> (SmallVec<[(BindingIndex, &'a KeyBinding); 1]>, bool) {
         let mut matched_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
-        let mut pending_bindings = SmallVec::<[(BindingIndex, &KeyBinding); 1]>::new();
+        let mut pending_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
 
         for (ix, binding) in keymap_bindings {
             let Some(pending) = binding.match_keystrokes(input) else {
@@ -209,16 +209,40 @@ impl Keymap {
             if !pending {
                 matched_bindings.push((depth, BindingIndex(ix), binding));
             } else {
-                pending_bindings.push((BindingIndex(ix), binding));
+                pending_bindings.push((depth, BindingIndex(ix), binding));
             }
         }
 
+        let bindings = Self::dispatched_bindings(matched_bindings);
+        let first_binding_index = bindings.first().map(|(ix, _)| *ix);
+        let pending = pending_bindings.iter().any(|(_, ix, binding)| {
+            if is_no_action(&*binding.action)
+                || is_unbind(&*binding.action)
+                || first_binding_index.is_some_and(|first_ix| first_ix > *ix)
+            {
+                return false;
+            }
+            let same_keystrokes = pending_bindings
+                .iter()
+                .filter(|(_, _, other)| other.keystrokes == binding.keystrokes)
+                .copied()
+                .collect();
+            Self::dispatched_bindings(same_keystrokes)
+                .iter()
+                .any(|(dispatched_ix, _)| dispatched_ix == ix)
+        });
+
+        (bindings, pending)
+    }
+
+    fn dispatched_bindings(
+        mut matched_bindings: SmallVec<[(usize, BindingIndex, &KeyBinding); 1]>,
+    ) -> SmallVec<[(BindingIndex, &KeyBinding); 1]> {
         matched_bindings.sort_by(|(depth_a, ix_a, _), (depth_b, ix_b, _)| {
             depth_b.cmp(depth_a).then(ix_b.cmp(ix_a))
         });
 
         let mut bindings: SmallVec<[_; 1]> = SmallVec::new();
-        let mut first_binding_index = None;
         let mut unbound_bindings: Vec<&KeyBinding> = Vec::new();
         // A `NoAction` binding suppresses out-ranked bindings from sources with
         // equal or weaker precedence, while bindings from stronger sources (a
@@ -250,25 +274,11 @@ impl Keymap {
             }
 
             bindings.push((ix, binding));
-            first_binding_index.get_or_insert(ix);
         }
 
-        let mut pending = FxHashSet::default();
-        for (ix, binding) in pending_bindings.into_iter().rev() {
-            if let Some(binding_ix) = first_binding_index
-                && binding_ix > ix
-            {
-                continue;
-            }
-            if is_no_action(&*binding.action) || is_unbind(&*binding.action) {
-                pending.remove(&&binding.keystrokes);
-                continue;
-            }
-            pending.insert(&binding.keystrokes);
-        }
-
-        (bindings, !pending.is_empty())
+        bindings
     }
+
     /// Check if the given binding is enabled, given a certain key context.
     /// Returns the deepest depth at which the binding matches, or None if it doesn't match.
     fn binding_enabled(&self, binding: &KeyBinding, contexts: &[KeyContext]) -> Option<usize> {
@@ -562,6 +572,44 @@ mod tests {
         let space_editor = keymap.bindings_for_input(&[space()], &editor_workspace_context());
         assert!(space_editor.0.is_empty());
         assert!(space_editor.1);
+    }
+
+    #[test]
+    fn test_chord_prefix_is_pending_while_the_chord_dispatches() {
+        let context_stack = ["Workspace", "Editor"].map(|name| KeyContext::parse(name).unwrap());
+        let chord = ["ctrl-k", "a"].map(|key| Keystroke::parse(key).unwrap());
+        let unbind_beta = || Unbind("test_only::ActionBeta".into());
+
+        for (bindings, dispatches) in [
+            (
+                vec![
+                    KeyBinding::new("ctrl-k a", ActionAlpha {}, Some("Workspace")),
+                    KeyBinding::new("ctrl-k a", ActionBeta {}, Some("Editor")),
+                    KeyBinding::new("ctrl-k a", unbind_beta(), Some("Editor")),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    KeyBinding::new("ctrl-k a", ActionAlpha {}, Some("Editor")),
+                    KeyBinding::new("ctrl-k a", NoAction {}, Some("Workspace")),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    KeyBinding::new("ctrl-k a", ActionBeta {}, Some("Editor")),
+                    KeyBinding::new("ctrl-k a", unbind_beta(), Some("Editor")),
+                ],
+                false,
+            ),
+        ] {
+            let keymap = Keymap::new(bindings);
+            let (_, pending) = keymap.bindings_for_input(&chord[..1], &context_stack);
+            let (dispatched, _) = keymap.bindings_for_input(&chord, &context_stack);
+            assert_eq!(pending, dispatches);
+            assert_eq!(!dispatched.is_empty(), dispatches);
+        }
     }
 
     #[test]

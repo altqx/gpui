@@ -1,7 +1,9 @@
 use std::{
+    cell::Cell,
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::Duration,
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -12,6 +14,8 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+
+const UNRESPONSIVE_OWNER_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -85,6 +89,7 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub inner: T,
     mime_types: Vec<String>,
+    last_read_failed: Cell<bool>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
@@ -92,6 +97,7 @@ impl<T: ReceiveData> DataOffer<T> {
         Self {
             inner: offer,
             mime_types: Vec::new(),
+            last_read_failed: Cell::new(false),
         }
     }
 
@@ -113,7 +119,14 @@ impl<T: ReceiveData> DataOffer<T> {
 
         connection.flush().unwrap();
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
+        let timeout = if self.last_read_failed.get() {
+            UNRESPONSIVE_OWNER_TIMEOUT
+        } else {
+            PIPE_READ_TIMEOUT
+        };
+        let result = read_fd_with_timeout(fd, timeout);
+        self.last_read_failed.set(result.is_err());
+        match result {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
@@ -167,7 +180,7 @@ impl Clipboard {
         Self {
             connection,
             loop_handle,
-            self_mime: format!("pid/{}", std::process::id()),
+            self_mime: format!("gpui/{}", uuid::Uuid::new_v4()),
 
             contents: None,
             primary_contents: None,
@@ -271,32 +284,32 @@ impl Clipboard {
                 );
             }
         }
+        let mut file = File::from(fd);
         let mut written = 0;
-        self.loop_handle
-            .insert_source(
-                calloop::generic::Generic::new(
-                    File::from(fd),
-                    calloop::Interest::WRITE,
-                    calloop::Mode::Level,
-                ),
-                move |_, file, _| {
-                    let file = unsafe { file.get_mut() };
-                    loop {
-                        match file.write(&bytes[written..]) {
-                            Ok(n) if written + n == bytes.len() => {
-                                written += n;
-                                break Ok(PostAction::Remove);
-                            }
-                            Ok(n) => written += n,
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                break Ok(PostAction::Continue);
-                            }
-                            Err(_) => break Ok(PostAction::Remove),
-                        }
-                    }
-                },
-            )
-            .unwrap();
+        if write_available(&mut file, &bytes, &mut written) == PostAction::Remove {
+            return;
+        }
+        if let Err(err) = self.loop_handle.insert_source(
+            calloop::generic::Generic::new(file, calloop::Interest::WRITE, calloop::Mode::Level),
+            move |_, file, _| {
+                // SAFETY: the file is only written to, never replaced or closed.
+                let file = unsafe { file.get_mut() };
+                Ok(write_available(file, &bytes, &mut written))
+            },
+        ) {
+            log::error!("can't send the clipboard: {err}");
+        }
+    }
+}
+
+fn write_available(file: &mut File, bytes: &[u8], written: &mut usize) -> PostAction {
+    loop {
+        match file.write(&bytes[*written..]) {
+            Ok(n) if *written + n == bytes.len() => return PostAction::Remove,
+            Ok(n) => *written += n,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return PostAction::Continue,
+            Err(_) => return PostAction::Remove,
+        }
     }
 }
 
@@ -328,5 +341,23 @@ mod tests {
         assert_eq!(offered_mime_types(&both).len(), 1 + TEXT_MIME_TYPES.len());
         assert_eq!(bytes_as(&both, "image/png"), Some(png.bytes));
         assert_eq!(bytes_as(&both, "UTF8_STRING"), Some("dòng".into()));
+    }
+
+    #[test]
+    fn a_receiver_can_ask_for_the_clipboard_in_a_regular_file() {
+        let (socket, _compositor) = std::os::unix::net::UnixStream::pair().unwrap();
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let clipboard = Clipboard::new(
+            Connection::from_socket(socket).unwrap(),
+            event_loop.handle(),
+        );
+        let path = std::env::temp_dir().join(format!("gpui-clipboard-{}", uuid::Uuid::new_v4()));
+        let file = File::create(&path).unwrap();
+
+        clipboard.send_bytes(file.into(), b"copied".to_vec());
+
+        let received = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(received, b"copied");
     }
 }

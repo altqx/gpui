@@ -2,7 +2,7 @@ use super::{LineLayout, LineWrapper, ShapedGlyph, ShapedGlyphs, ShapedRun, WrapB
 use crate::{FontId, Pixels, px};
 use smallvec::SmallVec;
 use std::ops::Range;
-use unicode_bidi::{BidiClass, BidiInfo, bidi_class};
+use unicode_bidi::{BidiClass, BidiInfo, Direction, bidi_class, get_base_direction};
 
 /// One wrapped row of a paragraph that contains right-to-left text.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +52,10 @@ pub(crate) fn has_right_to_left(text: &str) -> bool {
     })
 }
 
+pub fn is_right_to_left_paragraph(text: &str) -> bool {
+    matches!(get_base_direction(text), Direction::Rtl)
+}
+
 struct Slot {
     font_id: FontId,
     glyph: ShapedGlyph,
@@ -74,14 +78,26 @@ pub(crate) fn wrap(
     let mut row_x = px(0.);
     for range in rows {
         row_starts.push(glyphs.len());
+        let visible_end = range.start + text[range.clone()].trim_end().len();
+        let hangs_trailing_space = range.end < text.len()
+            && slots
+                .iter()
+                .any(|slot| (range.start..visible_end).contains(&slot.glyph.index));
         let mut visual_runs = SmallVec::new();
         let mut clusters = Vec::new();
         let mut x = px(0.);
         for (run_range, is_rtl) in visual_level_runs(&bidi_info, range.clone()) {
-            let run_slots: Vec<&Slot> = slots
+            let (hanging_slots, run_slots): (Vec<&Slot>, Vec<&Slot>) = slots
                 .iter()
                 .filter(|slot| run_range.contains(&slot.glyph.index))
-                .collect();
+                .partition(|slot| {
+                    hangs_trailing_space && is_rtl && slot.glyph.index >= visible_end
+                });
+            clusters.extend(hanging_slots.iter().map(|slot| Cluster {
+                index: slot.glyph.index,
+                x: x..x,
+                is_rtl,
+            }));
             let left = run_slots
                 .iter()
                 .map(|slot| slot.glyph.position.x)
@@ -113,11 +129,14 @@ pub(crate) fn wrap(
                 x: run_start..x,
             });
         }
-        bidi_rows.push(BidiRow {
-            range,
-            visual_runs,
-            clusters,
-        });
+        bidi_rows.push(
+            BidiRow {
+                range,
+                visual_runs,
+                clusters,
+            }
+            .with_whole_clusters(),
+        );
         row_x += x;
     }
 
@@ -200,6 +219,7 @@ pub(crate) fn single_row(text: &str, layout: &LineLayout) -> BidiRow {
         visual_runs,
         clusters,
     }
+    .with_whole_clusters()
 }
 
 fn visual_slots(layout: &LineLayout) -> Vec<Slot> {
@@ -373,7 +393,7 @@ impl BidiRow {
     }
 
     /// Joins the glyphs drawn for one character, such as a letter and its dots.
-    pub(crate) fn with_whole_clusters(mut self) -> Self {
+    fn with_whole_clusters(mut self) -> Self {
         self.clusters.dedup_by(|next, cluster| {
             let is_same = next.index == cluster.index;
             if is_same {

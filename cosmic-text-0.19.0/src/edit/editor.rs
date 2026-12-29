@@ -375,6 +375,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 let mut these_attrs = final_attrs.split_off(data_line.len());
                 remaining_split_len -= data_line.len() + ending.as_str().len();
                 core::mem::swap(&mut these_attrs, &mut final_attrs);
+                final_attrs = final_attrs.split_off(ending.as_str().len());
                 line.append(&BufferLine::new(
                     data_line,
                     ending,
@@ -402,12 +403,9 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             for (range, ending) in lines_iter.rev() {
                 let data_line = &data[range];
                 remaining_split_len -= data_line.len() + ending.as_str().len();
-                let tmp = BufferLine::new(
-                    data_line,
-                    ending,
-                    final_attrs.split_off(remaining_split_len),
-                    Shaping::Advanced,
-                );
+                let mut these_attrs = final_attrs.split_off(remaining_split_len);
+                these_attrs.split_off(data_line.len());
+                let tmp = BufferLine::new(data_line, ending, these_attrs, Shaping::Advanced);
                 buffer.lines.insert(insert_line, tmp);
                 cursor.line += 1;
             }
@@ -749,7 +747,8 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
                     // Adjust cursor
                     if self.cursor.line == line_i && self.cursor.index > last_indent {
-                        self.cursor.index -= after_whitespace - last_indent;
+                        self.cursor.index =
+                            last_indent + self.cursor.index.saturating_sub(after_whitespace);
                     }
 
                     // Adjust selection
@@ -759,7 +758,8 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                         | Selection::Line(ref mut select)
                         | Selection::Word(ref mut select) => {
                             if select.line == line_i && select.index > last_indent {
-                                select.index -= after_whitespace - last_indent;
+                                select.index =
+                                    last_indent + select.index.saturating_sub(after_whitespace);
                             }
                         }
                     }

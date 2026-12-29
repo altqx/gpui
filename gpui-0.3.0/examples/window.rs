@@ -279,12 +279,10 @@ impl Render for WindowDemo {
                     cx,
                 );
 
-                cx.spawn(async move |_| {
-                    if answer.await.unwrap() == 0 {
-                        println!("You have clicked Ok");
-                    } else {
-                        println!("You have clicked Cancel");
-                    }
+                cx.spawn(async move |_| match answer.await {
+                    Ok(0) => println!("You have clicked Ok"),
+                    Ok(_) => println!("You have clicked Cancel"),
+                    Err(_) => println!("The window closed before you answered"),
                 })
                 .detach();
             }))
@@ -297,12 +295,10 @@ impl Render for WindowDemo {
                     cx,
                 );
 
-                cx.spawn(async move |_| {
-                    if answer.await.unwrap() == 0 {
-                        println!("You have clicked Ok");
-                    } else {
-                        println!("You have clicked Cancel");
-                    }
+                cx.spawn(async move |_| match answer.await {
+                    Ok(0) => println!("You have clicked Ok"),
+                    Ok(_) => println!("You have clicked Cancel"),
+                    Err(_) => println!("The window closed before you answered"),
                 })
                 .detach();
             }))

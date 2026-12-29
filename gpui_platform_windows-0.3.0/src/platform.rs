@@ -1650,36 +1650,45 @@ fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
     }
 }
 
+struct ShellItemIdList(*mut Common::ITEMIDLIST);
+
+impl Drop for ShellItemIdList {
+    fn drop(&mut self) {
+        // SAFETY: the list is null or came from the shell, which leaves freeing it to the caller.
+        unsafe { CoTaskMemFree(Some(self.0 as _)) };
+    }
+}
+
 fn open_target_in_explorer(target: &Path) -> Result<()> {
     let dir = target.parent().context("No parent folder found")?;
     let desktop = unsafe { SHGetDesktopFolder()? };
 
-    let mut dir_item = std::ptr::null_mut();
+    let mut dir_item = ShellItemIdList(std::ptr::null_mut());
     unsafe {
         desktop.ParseDisplayName(
             HWND::default(),
             None,
             &HSTRING::from(dir),
             None,
-            &mut dir_item,
+            &mut dir_item.0,
             std::ptr::null_mut(),
         )?;
     }
 
-    let mut file_item = std::ptr::null_mut();
+    let mut file_item = ShellItemIdList(std::ptr::null_mut());
     unsafe {
         desktop.ParseDisplayName(
             HWND::default(),
             None,
             &HSTRING::from(target),
             None,
-            &mut file_item,
+            &mut file_item.0,
             std::ptr::null_mut(),
         )?;
     }
 
-    let highlight = [file_item as *const _];
-    unsafe { SHOpenFolderAndSelectItems(dir_item as _, Some(&highlight), 0) }.or_else(|err| {
+    let highlight = [file_item.0 as *const _];
+    unsafe { SHOpenFolderAndSelectItems(dir_item.0 as _, Some(&highlight), 0) }.or_else(|err| {
         if err.code().0 == ERROR_FILE_NOT_FOUND.0 as i32 {
             // On some systems, the above call mysteriously fails with "file not
             // found" even though the file is there.  In these cases, ShellExecute()

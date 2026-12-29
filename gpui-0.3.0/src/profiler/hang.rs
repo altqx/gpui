@@ -62,9 +62,9 @@ struct ActiveUse {
     /// [`Self::was_active_during`].
     recent_inputs: std::collections::VecDeque<Instant>,
     accounted_until: Option<Instant>,
+    active_since: Option<Instant>,
     active_until: Option<Instant>,
-    first_input_since_accounted: Option<Instant>,
-    last_input_since_accounted: Option<Instant>,
+    earlier_active_time: Duration,
     suspended: bool,
 }
 
@@ -75,10 +75,18 @@ impl ActiveUse {
                 if !PASSIVE_INPUT_KINDS.contains(&input.kind) =>
             {
                 self.recent_inputs.push_back(input.end);
-                self.first_input_since_accounted.get_or_insert(input.start);
-                self.last_input_since_accounted = Some(
-                    self.last_input_since_accounted
-                        .map_or(input.end, |last| last.max(input.end)),
+                if self.active_until.is_none_or(|until| input.start > until) {
+                    let ended_span = self.unaccounted_active_time(input.start);
+                    self.earlier_active_time += ended_span;
+                    self.active_since = Some(
+                        self.accounted_until
+                            .map_or(input.start, |accounted| accounted.max(input.start)),
+                    );
+                }
+                let until = input.end + ACTIVE_USE_WINDOW;
+                self.active_until = Some(
+                    self.active_until
+                        .map_or(until, |previous| previous.max(until)),
                 );
             }
             ForegroundJournalEntry::Boundary(IntervalBoundary::PowerTransition { .. }) => {
@@ -98,7 +106,14 @@ impl ActiveUse {
             .any(|input| *input >= since && *input <= end)
     }
 
-    fn take(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
+    fn unaccounted_active_time(&self, now: Instant) -> Duration {
+        match (self.active_since, self.active_until) {
+            (Some(since), Some(until)) => until.min(now).saturating_duration_since(since),
+            _ => Duration::ZERO,
+        }
+    }
+
+    fn forget_old_inputs(&mut self, now: Instant) {
         // Incidents are judged soon after they end; inputs older than this
         // can't be within the active window of anything still being sealed.
         let retained_since = now.checked_sub(ACTIVE_USE_WINDOW * 10);
@@ -109,21 +124,15 @@ impl ActiveUse {
         {
             self.recent_inputs.pop_front();
         }
-        let since = self.accounted_until.replace(now);
-        let previous_until = self.active_until;
-        let first_input = self.first_input_since_accounted.take();
-        if let Some(last_input) = self.last_input_since_accounted.take() {
-            let until = last_input + ACTIVE_USE_WINDOW;
-            self.active_until = Some(previous_until.map_or(until, |previous| previous.max(until)));
-        }
-        let (Some(since), false) = (since, std::mem::take(&mut self.suspended)) else {
+    }
+
+    fn take(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
+        let active =
+            std::mem::take(&mut self.earlier_active_time) + self.unaccounted_active_time(now);
+        self.active_since = self.active_since.map(|since| since.max(now));
+        let first_take = self.accounted_until.replace(now).is_none();
+        if std::mem::take(&mut self.suspended) || first_take {
             return Duration::ZERO;
-        };
-        let continued_until = previous_until.map_or(since, |until| until.min(now).max(since));
-        let mut active = continued_until.duration_since(since);
-        if let (Some(first_input), Some(active_until)) = (first_input, self.active_until) {
-            let start = first_input.max(continued_until);
-            active += active_until.min(now).saturating_duration_since(start);
         }
         active.min(max_elapsed)
     }
@@ -228,7 +237,8 @@ impl HangDetector {
                 _ => None,
             });
         }
-        self.sealer
+        let incidents = self
+            .sealer
             .push_entries(drained.entries)
             .into_iter()
             .filter_map(|snapshot| {
@@ -238,7 +248,9 @@ impl HangDetector {
                 incident.during_active_use = self.activity.was_active_during(start, end);
                 Some(incident)
             })
-            .collect()
+            .collect();
+        self.activity.forget_old_inputs(Instant::now());
+        incidents
     }
 }
 
@@ -1305,6 +1317,15 @@ mod tests {
         assert!(activity.was_active_during(at(100), at(101)));
         assert!(!activity.was_active_during(at(141), at(142)));
         assert!(!activity.was_active_during(at(66), at(70)));
+
+        activity.take(at(200), max);
+        activity.observe(&input(210));
+        activity.observe(&input(240));
+        activity.observe(&input(3200));
+        assert_eq!(
+            activity.take(at(3800), Duration::from_secs(7200)),
+            Duration::from_secs(150)
+        );
     }
 
     /// Without a measured frame, only a single event as long as the frame

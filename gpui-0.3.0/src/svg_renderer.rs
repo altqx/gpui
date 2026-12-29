@@ -121,7 +121,7 @@ pub struct SvgTextFont<'a> {
 /// The size in which to rasterize the SVG.
 #[derive(Clone, Copy)]
 pub enum SvgSize {
-    /// A width in device pixels. The SVG retains its aspect ratio.
+    /// A box in device pixels that the SVG fits inside, retaining its aspect ratio.
     Size(Size<DevicePixels>),
     /// An exact width and height in device pixels.
     ExactSize(Size<DevicePixels>),
@@ -333,8 +333,12 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     let svg_size = tree.size();
     let (mut width, mut height) = match size {
         SvgSize::Size(size) => {
-            let scale = i32::from(size.width) as f32 / svg_size.width();
-            (svg_size.width() * scale, svg_size.height() * scale)
+            let scale = (i32::from(size.width) as f32 / svg_size.width())
+                .min(i32::from(size.height) as f32 / svg_size.height());
+            (
+                (svg_size.width() * scale).max(1.0),
+                (svg_size.height() * scale).max(1.0),
+            )
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
@@ -551,8 +555,8 @@ mod tests {
     use usvg::fontdb::{Database, Family, Query};
 
     const IBM_PLEX_REGULAR: &[u8] =
-        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
-    const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        include_bytes!("../test_fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+    const LILEX_REGULAR: &[u8] = include_bytes!("../test_fonts/lilex/Lilex-Regular.ttf");
 
     #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {
@@ -568,17 +572,29 @@ mod tests {
     }
 
     #[test]
-    fn preserves_aspect_ratio_for_width_constrained_size() -> Result<()> {
+    fn preserves_aspect_ratio_inside_the_requested_size() -> Result<()> {
         let renderer = SvgRenderer::new(Arc::new(()));
-        let svg = renderer.parse_svg(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24pt" height="12pt"></svg>"#,
-        )?;
-        let image = renderer.render_parsed(
-            &svg,
-            SvgSize::Size(Size::new(DevicePixels(24), DevicePixels(24))),
-        )?;
-
-        assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        for (svg, width, height) in [
+            (
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="24pt" height="12pt"></svg>"#,
+                24,
+                12,
+            ),
+            (
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="12pt" height="24pt"></svg>"#,
+                12,
+                24,
+            ),
+        ] {
+            let image = renderer.render_parsed(
+                &renderer.parse_svg(svg)?,
+                SvgSize::Size(Size::new(DevicePixels(24), DevicePixels(24))),
+            )?;
+            assert_eq!(
+                image.size(0),
+                Size::new(DevicePixels(width), DevicePixels(height))
+            );
+        }
         Ok(())
     }
 

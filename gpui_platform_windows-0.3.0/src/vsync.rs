@@ -69,10 +69,15 @@ fn get_dwm_interval() -> Result<Duration> {
     // Check for interval values that are impossibly low. A 29 microsecond
     // interval was seen (from a qpcRefreshPeriod of 60).
     if interval < VSYNC_INTERVAL_THRESHOLD {
-        Ok(retrieve_duration(
+        let refresh_interval = retrieve_duration(
             timing_info.rateRefresh.uiDenominator as u64,
             timing_info.rateRefresh.uiNumerator as u64,
-        ))
+        );
+        anyhow::ensure!(
+            refresh_interval >= VSYNC_INTERVAL_THRESHOLD,
+            "implausible refresh interval {refresh_interval:?}"
+        );
+        Ok(refresh_interval)
     } else {
         Ok(interval)
     }
@@ -80,13 +85,33 @@ fn get_dwm_interval() -> Result<Duration> {
 
 #[inline]
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
-    let ticks_per_microsecond = ticks_per_second / 1_000_000;
-    Duration::from_micros(counts / ticks_per_microsecond)
+    Duration::from_micros(
+        counts
+            .saturating_mul(1_000_000)
+            .checked_div(ticks_per_second)
+            .unwrap_or(0),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_come_from_counter_ticks_and_refresh_rates() {
+        for (counts, ticks_per_second, expected_micros) in [
+            (166_667, 10_000_000, 16_666),
+            (1, 60, 16_666),
+            (1000, 59_950, 16_680),
+            (1, 0, 0),
+        ] {
+            assert_eq!(
+                retrieve_duration(counts, ticks_per_second),
+                Duration::from_micros(expected_micros),
+                "{counts} / {ticks_per_second}"
+            );
+        }
+    }
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {

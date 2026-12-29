@@ -115,6 +115,7 @@ impl ReusedSubtree {
 #[derive(Default, Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
+    pub(crate) consumed_keystrokes: usize,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
 }
 
@@ -546,6 +547,7 @@ impl DispatchTree {
             if !bindings.is_empty() {
                 to_replay.push(Replay {
                     keystroke: input.drain(0..=last).next_back().unwrap(),
+                    consumed_keystrokes: last + 1,
                     bindings,
                 });
                 break;
@@ -554,6 +556,7 @@ impl DispatchTree {
         if to_replay.is_empty() {
             to_replay.push(Replay {
                 keystroke: input.remove(0),
+                consumed_keystrokes: 1,
                 ..Default::default()
             });
         }
@@ -1475,6 +1478,56 @@ mod tests {
     }
 
     #[crate::test]
+    fn replayed_keystrokes_remember_the_number_pad(cx: &mut TestAppContext) {
+        let (cx, _, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("1", TestAction, Some("Terminal")),
+                KeyBinding::new("2 3", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("1 2 3 4", TestAction, Some("Terminal")),
+            ],
+        );
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _observer = cx.update(|_, cx| {
+            let observed = observed.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                observed
+                    .borrow_mut()
+                    .push((event.keystroke.key.clone(), event.numpad));
+            })
+        });
+
+        for (pressed, replayed) in [
+            ([true, false, true], [true, true]),
+            ([false, true, false], [false, false]),
+        ] {
+            for (key, numpad) in ["1", "2", "3"].into_iter().zip(pressed) {
+                cx.update(|window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse(key).expect("valid keystroke"),
+                            is_held: false,
+                            prefer_character_input: false,
+                            numpad,
+                        }),
+                        cx,
+                    );
+                });
+            }
+            assert!(observed.borrow().is_empty());
+            cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            assert_eq!(
+                observed.take(),
+                [
+                    ("1".to_string(), replayed[0]),
+                    ("3".to_string(), replayed[1])
+                ]
+            );
+        }
+    }
+
+    #[crate::test]
     fn a_modifier_held_while_the_window_changes_hands_is_no_tap(cx: &mut TestAppContext) {
         let (cx, _, _) = setup_pending_input_test(cx, []);
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
@@ -1486,6 +1539,12 @@ mod tests {
             cx.simulate_modifiers_change(Modifiers::none());
             assert!(observed_keystrokes.borrow().is_empty(), "active: {active}");
         }
+
+        cx.simulate_modifiers_change(Modifiers::alt());
+        let window = cx.window_handle();
+        cx.test_window(window).simulate_keyboard_grab();
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(observed_keystrokes.borrow().is_empty());
 
         simulate_modifier_tap(cx, Modifiers::alt());
         assert_eq!(observed_keystrokes.borrow().len(), 1);

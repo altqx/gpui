@@ -96,7 +96,7 @@ impl ShapedLine {
 
     fn bidi_row(&self) -> Option<BidiRow> {
         (self.text.len() == self.layout.len && self.has_right_to_left())
-            .then(|| bidi_wrap::single_row(&self.text, &self.layout).with_whole_clusters())
+            .then(|| bidi_wrap::single_row(&self.text, &self.layout))
     }
 
     /// The x of the caret before the character at `index`: that character's left edge, or its
@@ -614,34 +614,61 @@ impl<'a> DecorationRunLookup<'a> {
 
 struct VisualGlyphDecoration {
     left_x: Pixels,
+    index: usize,
     decoration_ix: usize,
 }
 
-fn glyph_visual_span(
-    left_x: Pixels,
-    sorted_xs: &[Pixels],
+fn glyph_visual_spans(
+    glyphs: &[VisualGlyphDecoration],
     line_right_x: Pixels,
     fallback_half_width: Pixels,
-) -> (Pixels, Pixels) {
-    let next_idx = sorted_xs.partition_point(|&x| x <= left_x);
-    let right_x = sorted_xs
-        .get(next_idx)
-        .copied()
-        .unwrap_or(line_right_x)
-        .max(left_x);
-    if right_x == left_x {
-        (left_x - fallback_half_width, left_x)
-    } else {
-        (left_x, right_x)
+) -> SmallVec<[Option<(Pixels, Pixels)>; 64]> {
+    let mut spans: SmallVec<[Option<(Pixels, Pixels)>; 64]> = smallvec![None; glyphs.len()];
+    let mut order: SmallVec<[usize; 64]> = (0..glyphs.len()).collect();
+    order.sort_by(|a, b| f32::from(glyphs[*a].left_x).total_cmp(&f32::from(glyphs[*b].left_x)));
+
+    let mut runs_with_width: SmallVec<[usize; 32]> = SmallVec::new();
+    let mut previous: Option<&VisualGlyphDecoration> = None;
+    let mut stacks = order
+        .chunk_by(|a, b| glyphs[*a].left_x == glyphs[*b].left_x)
+        .peekable();
+    while let Some(stack) = stacks.next() {
+        let left_x = glyphs[stack[0]].left_x;
+        let next = stacks.peek().map(|next| &glyphs[next[0]]);
+        let right_x = next.map_or(line_right_x, |next| next.left_x);
+        if right_x > left_x {
+            let with_advance = glyph_with_advance(glyphs, stack, previous, next);
+            spans[with_advance] = Some((left_x, right_x));
+            runs_with_width.push(glyphs[with_advance].decoration_ix);
+        }
+        previous = Some(&glyphs[stack[0]]);
     }
+    runs_with_width.sort_unstable();
+
+    for (glyph, span) in glyphs.iter().zip(spans.iter_mut()) {
+        if span.is_none() && runs_with_width.binary_search(&glyph.decoration_ix).is_err() {
+            *span = Some((glyph.left_x - fallback_half_width, glyph.left_x));
+        }
+    }
+    spans
 }
 
-fn collect_sorted_xs(glyphs: &[VisualGlyphDecoration], line_right_x: Pixels) -> SmallVec<[Pixels; 64]> {
-    let mut xs: SmallVec<[Pixels; 64]> = glyphs.iter().map(|g| g.left_x).collect();
-    xs.push(line_right_x);
-    xs.sort_by(|a, b| f32::from(*a).total_cmp(&f32::from(*b)));
-    xs.dedup();
-    xs
+fn glyph_with_advance(
+    glyphs: &[VisualGlyphDecoration],
+    stack: &[usize],
+    previous: Option<&VisualGlyphDecoration>,
+    next: Option<&VisualGlyphDecoration>,
+) -> usize {
+    let by_index = |ix: &usize| glyphs[*ix].index;
+    let mut in_text_order: SmallVec<[usize; 4]> = SmallVec::from_slice(stack);
+    in_text_order.sort_by_key(by_index);
+    let (first, last) = (in_text_order[0], in_text_order[stack.len() - 1]);
+    let left_to_right = match (previous, next) {
+        (_, Some(next)) => next.index > glyphs[first].index,
+        (Some(previous), None) => previous.index < glyphs[last].index,
+        (None, None) => true,
+    };
+    if left_to_right { last } else { first }
 }
 
 fn flush_line_decorations(
@@ -665,19 +692,20 @@ fn flush_line_decorations(
     if glyphs.is_empty() {
         return;
     }
-    let sorted_xs = collect_sorted_xs(glyphs, line_right_x);
+    let visual_spans = glyph_visual_spans(glyphs, line_right_x, fallback_half_width);
 
     let mut underlines: SmallVec<[(Pixels, Pixels, UnderlineStyle, Range<usize>); 8]> =
         SmallVec::new();
     let mut strikethroughs: SmallVec<[(Pixels, Pixels, StrikethroughStyle); 8]> = SmallVec::new();
 
-    for entry in glyphs.iter() {
+    for (entry, span) in glyphs.iter().zip(visual_spans) {
         let run = &decoration_runs[entry.decoration_ix];
         if run.underline.is_none() && run.strikethrough.is_none() {
             continue;
         }
-        let (left_x, right_x) =
-            glyph_visual_span(entry.left_x, &sorted_xs, line_right_x, fallback_half_width);
+        let Some((left_x, right_x)) = span else {
+            continue;
+        };
         let run_start = starts[entry.decoration_ix];
         let run_range = run_start..run_start + run.len as usize;
 
@@ -759,14 +787,15 @@ fn flush_line_backgrounds(
     if glyphs.is_empty() {
         return;
     }
-    let sorted_xs = collect_sorted_xs(glyphs, line_right_x);
+    let visual_spans = glyph_visual_spans(glyphs, line_right_x, fallback_half_width);
     let mut spans: SmallVec<[(Pixels, Pixels, Hsla); 8]> = SmallVec::new();
-    for entry in glyphs.iter() {
+    for (entry, span) in glyphs.iter().zip(visual_spans) {
         let Some(bg) = decoration_runs[entry.decoration_ix].background_color else {
             continue;
         };
-        let (left_x, right_x) =
-            glyph_visual_span(entry.left_x, &sorted_xs, line_right_x, fallback_half_width);
+        let Some((left_x, right_x)) = span else {
+            continue;
+        };
         spans.push((left_x, right_x, bg));
     }
     spans.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
@@ -873,6 +902,7 @@ fn paint_line(
                 let color = if let Some((decoration_ix, _, style_run)) = lookup.lookup(glyph.index) {
                     visual_glyphs.push(VisualGlyphDecoration {
                         left_x: glyph_origin.x,
+                        index: glyph.index,
                         decoration_ix,
                     });
                     style_run.color
@@ -1000,6 +1030,7 @@ fn paint_line_background(
                 if let Some((decoration_ix, _, _)) = lookup.lookup(glyph.index) {
                     visual_glyphs.push(VisualGlyphDecoration {
                         left_x: glyph_origin.x,
+                        index: glyph.index,
                         decoration_ix,
                     });
                 }
@@ -1313,6 +1344,48 @@ mod tests {
                 assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
             }
         });
+    }
+
+    #[test]
+    fn zero_width_glyphs_do_not_decorate_their_neighbours() {
+        let line_right_x = px(30.);
+        let half_width = px(8.);
+        let span = |left: f32, right: f32| Some((px(left), px(right)));
+        for (name, glyphs, expected) in [
+            (
+                "left to right",
+                [(0., 0, 0), (10., 1, 0), (10., 4, 1), (20., 5, 1)],
+                [span(0., 10.), None, span(10., 20.), span(20., 30.)],
+            ),
+            (
+                "right to left",
+                [(0., 6, 1), (10., 2, 0), (10., 3, 1), (20., 0, 0)],
+                [span(0., 10.), span(10., 20.), None, span(20., 30.)],
+            ),
+            (
+                "end of the line",
+                [(0., 0, 0), (10., 1, 0), (20., 2, 1), (30., 3, 1)],
+                [span(0., 10.), span(10., 20.), span(20., 30.), None],
+            ),
+            (
+                "a run without any width",
+                [(0., 0, 0), (10., 1, 0), (20., 2, 0), (30., 3, 1)],
+                [
+                    span(0., 10.),
+                    span(10., 20.),
+                    span(20., 30.),
+                    span(22., 30.),
+                ],
+            ),
+        ] {
+            let glyphs = glyphs.map(|(left_x, index, decoration_ix)| VisualGlyphDecoration {
+                left_x: px(left_x),
+                index,
+                decoration_ix,
+            });
+            let spans = glyph_visual_spans(&glyphs, line_right_x, half_width);
+            assert_eq!(spans.as_slice(), expected, "{name}");
+        }
     }
 
     #[gpui::test]

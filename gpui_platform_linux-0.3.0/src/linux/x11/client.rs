@@ -164,6 +164,12 @@ pub struct Xdnd {
     position: Point<Pixels>,
 }
 
+impl Xdnd {
+    fn is_accepted(&self) -> bool {
+        self.drag_type != 0
+    }
+}
+
 #[derive(Debug)]
 struct PointerDeviceState {
     horizontal: ScrollAxisState,
@@ -182,6 +188,28 @@ struct ScrollAxisState {
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
     scroll_value: Option<f32>,
+}
+
+#[derive(Debug, Default)]
+struct KeyRepeat {
+    pressed: FxHashSet<xproto::Keycode>,
+    repeating: Option<xproto::Keycode>,
+}
+
+impl KeyRepeat {
+    fn track(&mut self, event: &Event) {
+        match event {
+            Event::KeyPress(event) => {
+                let newly_pressed = self.pressed.insert(event.detail);
+                self.repeating = (!newly_pressed).then_some(event.detail);
+            }
+            Event::KeyRelease(event) => {
+                self.pressed.remove(&event.detail);
+            }
+            Event::FocusOut(_) => self.pressed.clear(),
+            _ => {}
+        }
+    }
 }
 
 pub struct X11ClientState {
@@ -215,7 +243,10 @@ pub struct X11ClientState {
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
+    pending_mouse_exit: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    keyboard_grabbed: bool,
+    key_repeat: KeyRepeat,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -270,6 +301,9 @@ impl X11ClientStatePtr {
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
+        }
+        if state.pending_mouse_exit == Some(x_window) {
+            state.pending_mouse_exit = None;
         }
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
@@ -425,8 +459,8 @@ impl X11Connection {
             .reply()
             .context("Failed to get XCB atoms")?;
 
-        let root = xcb_connection.setup().roots[0].root;
-        let compositor_present = check_compositor_present(&xcb_connection, root);
+        let root = xcb_connection.setup().roots[x_root_index].root;
+        let compositor_present = check_compositor_present(&xcb_connection, x_root_index, root);
         let gtk_frame_extents_supported =
             wm_supports(&xcb_connection, &atoms, root, atoms._GTK_FRAME_EXTENTS);
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
@@ -550,7 +584,10 @@ impl X11Connection {
                 atoms,
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
+                pending_mouse_exit: None,
                 keyboard_focused_window: None,
+                keyboard_grabbed: false,
+                key_repeat: KeyRepeat::default(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -825,6 +862,7 @@ impl X11Client {
 
             for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
+                state.key_repeat.track(&event);
                 if !state.has_xim() {
                     drop(state);
                     self.handle_event(event);
@@ -895,7 +933,18 @@ impl X11Client {
             }
 
             if displays_changed {
-                let common = self.0.borrow().common.clone();
+                let (common, windows) = {
+                    let state = self.0.borrow();
+                    let windows = state
+                        .windows
+                        .values()
+                        .map(|window| window.window.clone())
+                        .collect::<Vec<_>>();
+                    (state.common.clone(), windows)
+                };
+                for window in windows {
+                    window.refresh_display();
+                }
                 LinuxCommon::report_displays_changed(&common);
             }
 
@@ -979,7 +1028,23 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
+    fn track_keyboard_grab(&self, event: &xproto::FocusInEvent) {
+        let mut state = self.0.borrow_mut();
+        state.keyboard_grabbed = matches!(
+            event.mode,
+            xproto::NotifyMode::GRAB | xproto::NotifyMode::WHILE_GRABBED
+        );
+        let focused_window_id = state.keyboard_focused_window;
+        drop(state);
+        if let Some(window) = focused_window_id.and_then(|window_id| self.get_window(window_id)) {
+            window.report_keyboard_grab();
+        }
+    }
+
     fn handle_event(&self, event: Event) -> Option<()> {
+        if let Event::FocusIn(event) | Event::FocusOut(event) = &event {
+            self.track_keyboard_grab(event);
+        }
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1008,7 +1073,7 @@ impl X11Client {
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if atom == delete_window_atom {
-                    if window.should_close() {
+                    if !window.is_blocked() && window.should_close() {
                         // window "x" button clicked by user
                         // Rest of the close logic is handled in drop_window()
                         window.close();
@@ -1034,14 +1099,16 @@ impl X11Client {
                             state.xdnd_state.other_window,
                         );
                     } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
+                        state.xdnd_state.drag_type = [arg2, arg3, arg4]
                             .into_iter()
                             .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
-                            state.xdnd_state.drag_type = atom;
-                        }
+                            .unwrap_or_default();
                     }
                 } else if event.type_ == state.atoms.XdndLeave {
+                    if !state.xdnd_state.is_accepted() {
+                        state.xdnd_state = Xdnd::default();
+                        return Some(());
+                    }
                     let position = state.xdnd_state.position;
                     drop(state);
                     window
@@ -1058,7 +1125,8 @@ impl X11Client {
                             px(pos.win_y as f32 / state.scale_factor),
                         );
                     }
-                    if !state.xdnd_state.retrieved {
+                    let accepted = state.xdnd_state.is_accepted();
+                    if accepted && !state.xdnd_state.retrieved {
                         check_reply(
                             || "Failed to convert selection for drag and drop",
                             state.xcb_connection.convert_selection(
@@ -1076,19 +1144,28 @@ impl X11Client {
                         &state.atoms,
                         event.window,
                         state.xdnd_state.other_window,
-                        arg4,
+                        accepted.then_some(arg4),
                     );
+                    if !accepted {
+                        return Some(());
+                    }
                     let position = state.xdnd_state.position;
                     drop(state);
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
                 } else if event.type_ == state.atoms.XdndDrop {
+                    let accepted = state.xdnd_state.is_accepted();
                     xdnd_send_finished(
                         &state.xcb_connection,
                         &state.atoms,
                         event.window,
                         state.xdnd_state.other_window,
+                        accepted,
                     );
+                    if !accepted {
+                        state.xdnd_state = Xdnd::default();
+                        return Some(());
+                    }
                     let position = state.xdnd_state.position;
                     drop(state);
                     window
@@ -1107,7 +1184,7 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        u32::MAX,
                     ),
                 )
                 .log_err();
@@ -1233,20 +1310,27 @@ impl X11Client {
                 {
                     drop(state);
                 } else {
-                    let focused_window_id = state.keyboard_focused_window?;
                     state.modifiers = modifiers;
                     state.last_modifiers_changed_event = modifiers;
                     state.capslock = capslock;
                     state.last_capslock_changed_event = capslock;
+                    let focused_window_id = state.keyboard_focused_window;
+                    let keyboard_grabbed = state.keyboard_grabbed;
                     drop(state);
 
-                    let focused_window = self.get_window(focused_window_id)?;
-                    focused_window.handle_input(PlatformInput::ModifiersChanged(
-                        ModifiersChangedEvent {
-                            modifiers,
-                            capslock,
-                        },
-                    ));
+                    if let Some(focused_window) =
+                        focused_window_id.and_then(|window_id| self.get_window(window_id))
+                    {
+                        focused_window.handle_input(PlatformInput::ModifiersChanged(
+                            ModifiersChangedEvent {
+                                modifiers,
+                                capslock,
+                            },
+                        ));
+                        if keyboard_grabbed {
+                            focused_window.report_keyboard_grab();
+                        }
+                    }
                 }
 
                 if new_layout != old_layout {
@@ -1313,10 +1397,11 @@ impl X11Client {
                     }
                     keystroke
                 };
+                let is_held = state.key_repeat.repeating == Some(event.detail);
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                     numpad,
                 }));
@@ -1370,6 +1455,9 @@ impl X11Client {
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
+                        if pressed_button_from_mask(event.button_mask[0]).is_none() {
+                            state.pending_mouse_exit = None;
+                        }
                         let click_elapsed = state.last_click.elapsed();
                         if click_elapsed < DOUBLE_CLICK_INTERVAL
                             && state
@@ -1435,6 +1523,9 @@ impl X11Client {
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
+                        let held_buttons = event.button_mask[0] & !(1 << event.detail);
+                        let exited = pressed_button_from_mask(held_buttons).is_none()
+                            && state.pending_mouse_exit.take() == Some(event.event);
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -1442,6 +1533,13 @@ impl X11Client {
                             modifiers,
                             click_count,
                         }));
+                        if exited {
+                            window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
+                                pressed_button: None,
+                                position,
+                                modifiers,
+                            }));
+                        }
                     }
                     Some(ButtonOrScroll::Scroll(_)) => {}
                     None => {}
@@ -1513,6 +1611,7 @@ impl X11Client {
                 window.set_hovered(true);
                 let mut state = self.0.borrow_mut();
                 state.mouse_focused_window = Some(event.event);
+                state.pending_mouse_exit = None;
                 state.restore_cursor_after_hide();
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
@@ -1528,14 +1627,19 @@ impl X11Client {
                 );
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
+                if pressed_button.is_some() {
+                    state.pending_mouse_exit = Some(event.event);
+                }
                 drop(state);
 
                 let window = self.get_window(event.event)?;
-                window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
-                    pressed_button,
-                    position,
-                    modifiers,
-                }));
+                if pressed_button.is_none() {
+                    window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
+                        pressed_button,
+                        position,
+                        modifiers,
+                    }));
+                }
                 window.set_hovered(false);
             }
             Event::XinputHierarchy(event) => {
@@ -2252,13 +2356,13 @@ impl X11ClientState {
                 }
             }
             if errors.is_empty() {
+                Err(anyhow!("did not find cursor icons {:?}", cursor_icon_names))
+            } else {
                 Err(anyhow!(
                     "errors while loading cursor icons {:?}:\n{}",
                     cursor_icon_names,
                     errors
                 ))
-            } else {
-                Err(anyhow!("did not find cursor icons {:?}", cursor_icon_names))
             }
         };
 
@@ -2442,9 +2546,12 @@ fn select_display_events(xcb: &XCBConnection, root: xproto::Window) -> anyhow::R
     Ok(())
 }
 
-fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
-    // Method 1: Check for _NET_WM_CM_S{root}
-    let atom_name = format!("_NET_WM_CM_S{}", root);
+fn check_compositor_present(
+    xcb_connection: &XCBConnection,
+    x_root_index: usize,
+    root: xproto::Window,
+) -> bool {
+    let atom_name = format!("_NET_WM_CM_S{x_root_index}");
     let atom1 = get_reply(
         || format!("Failed to intern {atom_name}"),
         xcb_connection.intern_atom(false, atom_name.as_bytes()),
@@ -2463,7 +2570,6 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
         _ => false,
     };
 
-    // Method 2: Check for _NET_WM_CM_OWNER
     let atom_name = "_NET_WM_CM_OWNER";
     let atom2 = get_reply(
         || format!("Failed to intern {atom_name}"),
@@ -2479,36 +2585,12 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
             .map(|reply| reply.value_len > 0)
             .unwrap_or(false)
         }
-        _ => return false,
+        _ => false,
     };
 
-    // Method 3: Check for _NET_SUPPORTING_WM_CHECK
-    let atom_name = "_NET_SUPPORTING_WM_CHECK";
-    let atom3 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method3 = match atom3.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name}"),
-                xcb_connection.get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 1),
-            )
-            .map(|reply| reply.value_len > 0)
-            .unwrap_or(false)
-        }
-        _ => return false,
-    };
+    log::debug!("Compositor detection: _NET_WM_CM_S?={method1}, _NET_WM_CM_OWNER={method2}");
 
-    log::debug!(
-        "Compositor detection: _NET_WM_CM_S?={}, _NET_WM_CM_OWNER={}, _NET_SUPPORTING_WM_CHECK={}",
-        method1,
-        method2,
-        method3
-    );
-
-    method1 || method2 || method3
+    method1 || method2
 }
 
 pub(crate) fn wm_supports(
@@ -2542,12 +2624,7 @@ pub(crate) fn wm_supports(
 }
 
 fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
-    atom == atoms.TEXT
-        || atom == atoms.STRING
-        || atom == atoms.UTF8_STRING
-        || atom == atoms.TEXT_PLAIN
-        || atom == atoms.TEXT_PLAIN_UTF8
-        || atom == atoms.TextUriList
+    atom == atoms.TextUriList
 }
 
 fn xdnd_get_supported_atom(
@@ -2583,12 +2660,14 @@ fn xdnd_send_finished(
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
+    accepted: bool,
 ) {
+    let action = if accepted { atoms.XdndActionCopy } else { 0 };
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndFinished,
-        data: ClientMessageData::from([source, 1, atoms.XdndActionCopy, 0, 0]),
+        data: ClientMessageData::from([source, u32::from(accepted), action, 0, 0]),
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
@@ -2605,13 +2684,19 @@ fn xdnd_send_status(
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
-    action: u32,
+    accepted_action: Option<u32>,
 ) {
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndStatus,
-        data: ClientMessageData::from([source, 1, 0, 0, action]),
+        data: ClientMessageData::from([
+            source,
+            u32::from(accepted_action.is_some()),
+            0,
+            0,
+            accepted_action.unwrap_or_default(),
+        ]),
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
@@ -3136,6 +3221,32 @@ mod tests {
         assert!(!counts(Mode::NORMAL, Detail::POINTER));
         assert!(!counts(Mode::GRAB, Detail::NONLINEAR));
         assert!(!counts(Mode::UNGRAB, Detail::NONLINEAR));
+    }
+
+    #[test]
+    fn a_key_repeats_until_it_is_released_or_the_focus_leaves() {
+        let key = |detail| xproto::KeyPressEvent {
+            detail,
+            ..Default::default()
+        };
+        let mut key_repeat = KeyRepeat::default();
+        for (event, repeating) in [
+            (Event::KeyPress(key(9)), None),
+            (Event::KeyPress(key(9)), Some(9)),
+            (Event::KeyRelease(key(9)), Some(9)),
+            (Event::KeyPress(key(9)), None),
+            (Event::KeyPress(key(10)), None),
+            (Event::KeyRelease(key(9)), None),
+            (Event::KeyPress(key(10)), Some(10)),
+            (Event::KeyPress(key(50)), None),
+            (Event::KeyRelease(key(50)), None),
+            (Event::KeyPress(key(10)), Some(10)),
+            (Event::FocusOut(Default::default()), Some(10)),
+            (Event::KeyPress(key(10)), None),
+        ] {
+            key_repeat.track(&event);
+            assert_eq!(key_repeat.repeating, repeating, "{event:?}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use gpui_util::collections::FxHashMap;
@@ -23,6 +23,8 @@ use gpui::{
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
+const OPEN_CLIPBOARD_RETRIES: u32 = 10;
+const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
@@ -346,11 +348,18 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+        let mut retries_left = OPEN_CLIPBOARD_RETRIES;
+        loop {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Some(Self),
+                Err(_) if retries_left > 0 => {
+                    retries_left -= 1;
+                    std::thread::sleep(OPEN_CLIPBOARD_RETRY_DELAY);
+                }
+                Err(e) => {
+                    log::error!("Failed to open clipboard: {e}");
+                    return None;
+                }
             }
         }
     }

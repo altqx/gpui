@@ -9,23 +9,24 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    BorderStyle, Bounds, BoxShadow, Capslock, ClickEvent, ClickListener, Context, Corners,
+    CursorHideMode, CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
+    DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
+    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseClickEvent, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
+    PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowKind, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -971,8 +972,7 @@ impl TooltipId {
             .tooltip_bounds
             .as_ref()
             .is_some_and(|tooltip_bounds| {
-                tooltip_bounds.id == *self
-                    && tooltip_bounds.bounds.contains(&window.mouse_position())
+                tooltip_bounds.id == *self && window.pointer_is_over(tooltip_bounds.bounds)
             })
     }
 }
@@ -1039,6 +1039,7 @@ pub(crate) struct DeferredDraw {
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    image_cache_stack: Vec<AnyImageCache>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -1095,6 +1096,7 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -1565,6 +1567,7 @@ pub struct Window {
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    pub(crate) pointer_left: bool,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -1867,6 +1870,7 @@ impl PendingInputTimeout {
 #[derive(Default, Debug)]
 struct PendingInput {
     keystrokes: SmallVec<[Keystroke; 1]>,
+    numpad: SmallVec<[bool; 1]>,
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
 }
@@ -1929,6 +1933,21 @@ fn default_bounds(
         (false, false) => display_bounds.origin,
     };
     window_bounds_ctor(Bounds::new(final_origin, base_size))
+}
+
+fn display_containing(
+    bounds: Bounds<Pixels>,
+    opener_display: Option<DisplayId>,
+    primary_display: DisplayId,
+    mut displays: Vec<Rc<dyn PlatformDisplay>>,
+) -> Option<Rc<dyn PlatformDisplay>> {
+    displays.retain(|display| display.bounds().contains(&bounds.center()));
+    let position = |id: DisplayId| displays.iter().position(|display| display.id() == id);
+    let index = opener_display
+        .and_then(position)
+        .or_else(|| position(primary_display))
+        .unwrap_or(0);
+    displays.into_iter().nth(index)
 }
 
 fn centered_over(
@@ -2002,15 +2021,28 @@ impl Window {
             .as_ref()
             .and_then(|titlebar| titlebar.title.clone());
 
+        let opener = parent.or_else(|| cx.active_window());
         // Explicit bounds only make sense on the display they were computed for.
-        let active_window = parent
-            .or_else(|| cx.active_window())
+        let active_window = opener
             .filter(|_| window_bounds.is_none() || platform_placement)
             .and_then(|handle| cx.windows.get(handle.window_id())?.as_deref());
         let target_display_id = display_id.or_else(|| active_window.and_then(Window::display_id));
         let display = target_display_id
             .and_then(|display_id| cx.find_display(display_id))
-            .or_else(|| cx.primary_display());
+            .or_else(|| {
+                let primary = cx.primary_display()?;
+                let containing = window_bounds
+                    .filter(|_| !platform_placement)
+                    .and_then(|bounds| {
+                        display_containing(
+                            bounds.get_bounds(),
+                            opener.and_then(|opener| cx.window_display_id(opener.window_id())),
+                            primary.id(),
+                            cx.displays(),
+                        )
+                    });
+                Some(containing.unwrap_or(primary))
+            });
         let display_id = display
             .as_ref()
             .map(|display| display.id())
@@ -2610,6 +2642,16 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_keyboard_grab(Box::new({
+            let mut cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx, |_, window, _| {
+                        window.pending_modifier.saw_other_input = true;
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_visibility_change(Box::new({
             let mut cx = cx.to_async();
             move |_| {
@@ -2632,6 +2674,10 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
+                        if active && window.pointer_left {
+                            window.pointer_left = false;
+                            window.mouse_position = window.platform_window.mouse_position();
+                        }
                         window.refresh();
                     })
                     .with_context(|| {
@@ -2831,6 +2877,7 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
+            pointer_left: false,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -4251,6 +4298,10 @@ impl Window {
         self.mouse_position
     }
 
+    pub(crate) fn pointer_is_over(&self, bounds: Bounds<Pixels>) -> bool {
+        !self.pointer_left && bounds.contains(&self.mouse_position)
+    }
+
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
     /// events will be routed to listeners that check this hitbox's `is_hovered` status,
     /// regardless of actual hit testing. This enables drag operations that continue
@@ -4264,6 +4315,18 @@ impl Window {
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
         self.captured_hitbox = None;
+    }
+
+    pub(crate) fn cancel_pointer_press(&mut self, cx: &mut App) {
+        self.release_pointer();
+        if cx
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source_window == self.handle.id)
+        {
+            cx.stop_active_drag(self);
+        }
+        self.refresh();
     }
 
     /// Returns the hitbox that has captured the pointer, if any.
@@ -4680,7 +4743,11 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = if self.pointer_left {
+            HitTest::default()
+        } else {
+            self.next_frame.hit_test(self.mouse_position)
+        };
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -4770,7 +4837,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        window_bounds.right() - tooltip_bounds.size.width,
                     );
                 }
             }
@@ -4782,7 +4849,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        window_bounds.bottom() - tooltip_bounds.size.height,
                     );
                 }
             }
@@ -4844,6 +4911,8 @@ impl Window {
                         .clone_from(&deferred_draw.element_id_stack);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
+                    self.image_cache_stack
+                        .clone_from(&deferred_draw.image_cache_stack);
                     (
                         deferred_draw.element.take(),
                         deferred_draw.parent_node,
@@ -4889,6 +4958,7 @@ impl Window {
 
             self.element_id_stack.clear();
             self.text_style_stack.clear();
+            self.image_cache_stack.clear();
             round_start = round_end;
         }
     }
@@ -4908,6 +4978,8 @@ impl Window {
             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
             self.element_id_stack
                 .clone_from(&deferred_draw.element_id_stack);
+            self.image_cache_stack
+                .clone_from(&deferred_draw.image_cache_stack);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4933,6 +5005,7 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
+        self.image_cache_stack.clear();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4998,6 +5071,7 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
+                    image_cache_stack: deferred_draw.image_cache_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
@@ -5018,6 +5092,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -5045,6 +5120,10 @@ impl Window {
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
                 .iter()
                 .cloned(),
+        );
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
@@ -5228,6 +5307,7 @@ impl Window {
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
             self.text_system.truncate_layouts(index.line_layout_index);
+            self.a11y.truncate_prepaint(index.a11y_index);
         }
         result
     }
@@ -5492,6 +5572,7 @@ impl Window {
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            image_cache_stack: self.image_cache_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -6795,6 +6876,13 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if matches!(
+            event,
+            PlatformInput::MouseExited(_) | PlatformInput::FileDrop(FileDropEvent::Exited)
+        ) {
+            self.pointer_left = true;
+            self.refresh();
+        }
         if cx.is_window_blocked(self.handle.id) {
             if matches!(event, PlatformInput::MouseDown(_))
                 && let Some(modal) = cx.blocking_window_for(self.handle.id)
@@ -6804,6 +6892,9 @@ impl Window {
                         .update(cx, |_, window, _| window.platform_window.activate())
                         .ok();
                 });
+            }
+            if matches!(event, PlatformInput::FileDrop(FileDropEvent::Ended)) {
+                cx.end_platform_drag(self.handle.id);
             }
             return DispatchEventResult::default();
         }
@@ -6831,6 +6922,19 @@ impl Window {
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
+
+        if !matches!(
+            event,
+            PlatformInput::MouseExited(_)
+                | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+                | PlatformInput::MousePressure(_)
+                | PlatformInput::ModifiersChanged(_)
+                | PlatformInput::KeyDown(_)
+                | PlatformInput::KeyUp(_)
+                | PlatformInput::Touch(_)
+        ) {
+            self.pointer_left = false;
+        }
 
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
@@ -6884,6 +6988,7 @@ impl Window {
                             view: cx.new(|_| paths).into(),
                             cursor_offset: position,
                             cursor_style: None,
+                            source_window,
                             external_payload_source: None,
                         });
                     }
@@ -7070,6 +7175,7 @@ impl Window {
     }
 
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
+        self.pointer_left = false;
         match gesture {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
@@ -7335,13 +7441,16 @@ impl Window {
             &dispatch_path,
         );
 
+        currently_pending.numpad.push(numpad);
         if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, cx);
+            self.replay_pending_input(match_result.to_replay, &currently_pending.numpad, cx);
             cx.propagate_event = true;
         }
 
         if !match_result.pending.is_empty() {
             let previous_timeout = currently_pending.timeout.take();
+            let replayed = currently_pending.numpad.len() - match_result.pending.len();
+            currently_pending.numpad.drain(..replayed);
             currently_pending.keystrokes = match_result.pending;
             currently_pending.focus = self.focus;
 
@@ -7456,7 +7565,7 @@ impl Window {
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, cx)
+        self.replay_pending_input(to_replay, &currently_pending.numpad, cx)
     }
 
     fn finish_dispatch_key_event(
@@ -7673,16 +7782,24 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes())
     }
 
-    fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+    fn replay_pending_input(
+        &mut self,
+        replays: SmallVec<[Replay; 1]>,
+        numpad_keys: &[bool],
+        cx: &mut App,
+    ) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let mut replayed_keystrokes = 0;
 
         'replay: for replay in replays {
+            replayed_keystrokes += replay.consumed_keystrokes;
+            let numpad = numpad_keys[replayed_keystrokes - 1];
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
                 prefer_character_input: true,
-                numpad: false,
+                numpad,
             };
 
             cx.propagate_event = true;
@@ -7691,7 +7808,7 @@ impl Window {
                 if !cx.propagate_event {
                     self.dispatch_keystroke_observers(
                         &replay.keystroke,
-                        false,
+                        numpad,
                         InputPreference::KeyBindings,
                         Some(binding.action.as_ref()),
                         Vec::default(),
@@ -8292,8 +8409,36 @@ impl Window {
             .add_action_listener(node_id, action, Box::new(listener));
     }
 
+    pub(crate) fn on_a11y_click(
+        &mut self,
+        node_id: accesskit::NodeId,
+        hitbox: Hitbox,
+        listeners: Vec<ClickListener>,
+    ) {
+        self.on_a11y_action(node_id, accesskit::Action::Click, move |_, window, cx| {
+            let click = left_click_at(hitbox.bounds.center());
+            let hit_test = window.rendered_frame.hit_test(click.down.position);
+            if hit_test.ids[..hit_test.hover_hitbox_count].contains(&hitbox.id) {
+                window.dispatch_click(click, cx);
+                return;
+            }
+            let event = ClickEvent::Mouse(click);
+            for listener in &listeners {
+                listener(&event, window, cx);
+            }
+        });
+    }
+
+    fn dispatch_click(&mut self, click: MouseClickEvent, cx: &mut App) {
+        self.dispatch_event(PlatformInput::MouseDown(click.down), cx);
+        self.dispatch_event(PlatformInput::MouseUp(click.up), cx);
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        if cx.is_window_blocked(self.handle.id) {
+            return;
+        }
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         let mut listeners = self.a11y.take_action_listeners(&request);
@@ -8310,22 +8455,7 @@ impl Window {
         match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
-                    let center = bounds.center();
-                    let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: center,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                        first_mouse: false,
-                    });
-                    let mouse_up = PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: center,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                    });
-                    self.dispatch_event(mouse_down, cx);
-                    self.dispatch_event(mouse_up, cx);
+                    self.dispatch_click(left_click_at(bounds.center()), cx);
                 }
             }
             accesskit::Action::Focus => {
@@ -9124,6 +9254,24 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     }
 }
 
+fn left_click_at(position: Point<Pixels>) -> MouseClickEvent {
+    MouseClickEvent {
+        down: MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        },
+        up: MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        },
+    }
+}
+
 fn is_numpad_event(event: &dyn Any) -> bool {
     event
         .downcast_ref::<KeyDownEvent>()
@@ -9185,6 +9333,28 @@ mod tests {
             dialog_origin(point(px(-900.), px(-700.))),
             point(px(0.), px(0.))
         );
+    }
+
+    #[test]
+    fn explicit_bounds_pick_the_display_they_lie_on() {
+        use crate::{DisplayId, PlatformDisplay};
+
+        let display = |id, left: f32, width: f32| {
+            let mut display = crate::TestDisplay::with_id(DisplayId(id));
+            display.bounds = Bounds::new(point(px(left), px(0.)), size(px(width), px(1080.)));
+            Rc::new(display) as Rc<dyn PlatformDisplay>
+        };
+        let displays = vec![display(1, 0., 1920.), display(2, 1280., 1707.)];
+        let picked = |left: f32, opener_display| {
+            let bounds = Bounds::new(point(px(left), px(100.)), size(px(200.), px(200.)));
+            super::display_containing(bounds, opener_display, DisplayId(2), displays.clone())
+                .map(|display| display.id())
+        };
+
+        assert_eq!(picked(2000., Some(DisplayId(1))), Some(DisplayId(2)));
+        assert_eq!(picked(1400., Some(DisplayId(1))), Some(DisplayId(1)));
+        assert_eq!(picked(1400., None), Some(DisplayId(2)));
+        assert_eq!(picked(5000., Some(DisplayId(2))), None);
     }
 
     struct FocusReporter {
@@ -12244,6 +12414,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_keeps_its_window_control_areas(cx: &mut TestAppContext) {
+        struct TitleBar {
+            renders: usize,
+        }
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+                    .size_full()
+                    .window_control_area(crate::WindowControlArea::Drag)
+            }
+        }
+
+        struct Root(Entity<TitleBar>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let title_bar = cx.new(|_| TitleBar { renders: 0 });
+        let window = cx.add_window(|_, _| Root(title_bar.clone()));
+        cx.run_until_parked();
+        let renders = title_bar.read_with(cx, |title_bar, _| title_bar.renders);
+
+        for _ in 0..2 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let areas = &window.rendered_frame.window_control_hitboxes;
+                assert_eq!(areas.len(), 1);
+                assert_eq!(areas[0].0, crate::WindowControlArea::Drag);
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            title_bar.read_with(cx, |title_bar, _| title_bar.renders),
+            renders
+        );
+    }
+
+    #[gpui::test]
     fn test_drag_cursor_applies_before_next_paint(cx: &mut TestAppContext) {
         struct ResizeHandle;
 
@@ -12831,6 +13049,76 @@ mod tests {
 
         click(cx, a.into());
         assert_eq!(a_clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn opening_a_modal_window_cancels_the_press_behind_it(cx: &mut TestAppContext) {
+        struct Draggable;
+
+        impl Render for Draggable {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .id("draggable")
+                    .size_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| EmptyView))
+            }
+        }
+
+        for drag_started in [false, true] {
+            let window: AnyWindowHandle = cx.add_window(|_, _| Draggable).into();
+            let dispatch = |cx: &mut TestAppContext, event: PlatformInput| {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+            };
+            let move_to = |x, pressed_button| {
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(x), px(10.)),
+                    pressed_button,
+                    modifiers: Default::default(),
+                })
+            };
+
+            dispatch(
+                cx,
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+            );
+            if drag_started {
+                dispatch(cx, move_to(30., Some(MouseButton::Left)));
+            }
+            assert_eq!(cx.read(|cx| cx.has_active_drag()), drag_started);
+
+            let modal = cx
+                .app
+                .borrow_mut()
+                .open_window_sync(
+                    WindowOptions {
+                        application_modal: true,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| EmptyView),
+                )
+                .unwrap();
+            cx.run_until_parked();
+            modal
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+
+            dispatch(cx, move_to(60., None));
+            assert!(!cx.read(|cx| cx.has_active_drag()));
+        }
     }
 
     #[gpui::test]

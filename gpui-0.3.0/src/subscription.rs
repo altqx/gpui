@@ -91,10 +91,12 @@ where
                         return;
                     };
 
-                    subscribers.remove(&subscriber_id);
+                    let removed = subscribers.remove(&subscriber_id);
                     if subscribers.is_empty() {
                         lock.subscribers.remove(&emitter_key);
                     }
+                    drop(lock);
+                    drop(removed);
                 }
             })),
         };
@@ -212,7 +214,8 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
                 let state = state.clone();
                 move || {
                     state.set(SubscriberState::Dropped);
-                    this.borrow_mut().subscribers.remove(&subscriber_id);
+                    let removed = this.borrow_mut().subscribers.remove(&subscriber_id);
+                    drop(removed);
                 }
             })),
         };
@@ -364,6 +367,21 @@ mod tests {
         let (pending, _activate) = subscribers.insert_pending(40);
         assert_eq!(subscribers.remove().into_iter().count(), 0);
         drop(pending);
+    }
+
+    #[test]
+    fn dropping_a_subscription_drops_the_subscriptions_its_callback_holds() {
+        let subscribers = SubscriberSet::<usize, Option<Subscription>>::new();
+        let inner = subscribers.insert(1, None);
+        let outer = subscribers.insert(1, Some(inner));
+        drop(outer);
+        assert_eq!(subscribers.remove(&1).into_iter().count(), 0);
+
+        let subscribers = SingleSubscriberSet::<Option<Subscription>>::new();
+        let inner = subscribers.insert(None);
+        let outer = subscribers.insert(Some(inner));
+        drop(outer);
+        assert_eq!(subscribers.remove().into_iter().count(), 0);
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub(crate) struct TestWindowState {
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    keyboard_grab_callback: Option<Box<dyn FnMut()>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
@@ -138,6 +139,7 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
+            keyboard_grab_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
             hover_status_change_callback: None,
@@ -340,6 +342,16 @@ impl TestWindow {
         drop(lock);
         callback(active);
         self.0.lock().active_status_change_callback = Some(callback);
+    }
+
+    pub fn simulate_keyboard_grab(&self) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.keyboard_grab_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback();
+        self.0.lock().keyboard_grab_callback = Some(callback);
     }
 
     pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
@@ -639,6 +651,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().active_status_change_callback = Some(callback)
     }
 
+    fn on_keyboard_grab(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().keyboard_grab_callback = Some(callback)
+    }
+
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
         self.0.lock().visibility_callback = Some(callback);
     }
@@ -746,6 +762,7 @@ impl PlatformWindow for TestWindow {
         Some(self)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn capture_frame(&self, scene: &Scene) -> anyhow::Result<crate::FrameReadback> {
         let image = self.render_to_image(scene)?;
         Ok(Box::new(move || Ok(image)))

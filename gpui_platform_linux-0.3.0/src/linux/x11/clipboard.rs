@@ -313,8 +313,8 @@ impl Inner {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                for data in data_list {
-                    for format in formats {
+                for format in formats {
+                    for data in data_list {
                         if *format == data.format {
                             return Ok(data.clone());
                         }
@@ -747,9 +747,15 @@ impl Inner {
             success = true;
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
+            let stored_format =
+                if [self.atoms.UTF8_MIME_0, self.atoms.UTF8_MIME_1].contains(&event.target) {
+                    self.atoms.UTF8_STRING
+                } else {
+                    event.target
+                };
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                success = match data_list.iter().find(|d| d.format == stored_format) {
                     Some(data) if data.bytes.len() < self.largest_property() => {
                         self.server
                             .conn
@@ -804,6 +810,7 @@ impl Inner {
             .map_err(into_unknown)?;
 
         self.server.conn.flush().map_err(into_unknown)?;
+        self.extend_handover();
         Ok(finished)
     }
 
@@ -879,7 +886,14 @@ impl Inner {
             }
         }
         self.server.conn.flush().map_err(into_unknown)?;
+        self.extend_handover();
         Ok(finished)
+    }
+
+    fn extend_handover(&self) {
+        if *self.handover_state.lock() == ManagerHandoverState::InProgress {
+            self.handover_cv.notify_all();
+        }
     }
 
     fn watch(&self, window: Window, events: EventMask) -> Result<()> {
@@ -930,27 +944,21 @@ impl Inner {
         self.server.conn.flush().map_err(into_unknown)?;
 
         *handover_state = ManagerHandoverState::InProgress;
-        let max_handover_duration = Duration::from_millis(100);
+        let max_handover_pause = Duration::from_millis(100);
 
-        // Note that we are using a parking_lot condvar here, which doesn't wake up
-        // spuriously
-        let result = self
-            .handover_cv
-            .wait_for(&mut handover_state, max_handover_duration);
-
-        if *handover_state == ManagerHandoverState::Finished {
-            return Ok(());
+        while *handover_state != ManagerHandoverState::Finished {
+            if self
+                .handover_cv
+                .wait_for(&mut handover_state, max_handover_pause)
+                .timed_out()
+            {
+                log::warn!(
+                    "Could not hand the clipboard contents over to the clipboard manager. The request timed out."
+                );
+                break;
+            }
         }
-        if result.timed_out() {
-            log::warn!(
-                "Could not hand the clipboard contents over to the clipboard manager. The request timed out."
-            );
-            return Ok(());
-        }
-
-        Err(Error::unknown(
-            "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
-        ))
+        Ok(())
     }
 }
 
@@ -966,12 +974,12 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     }
 
     /// While saving to the clipboard manager, notes that it has the contents.
-    fn contents_written(clip: &Arc<Inner>, written: &mut bool, notified: bool) {
+    fn contents_written(clip: &Arc<Inner>, written: &mut bool, finished: bool) {
         let handover_state = clip.handover_state.lock();
         if *handover_state == ManagerHandoverState::InProgress {
             log::trace!("The contents were written to the clipboard manager.");
             *written = true;
-            if notified {
+            if finished {
                 handover_finished(clip, handover_state);
             }
         }
@@ -1028,7 +1036,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     .handle_selection_request(event, &mut transfers)
                     .map_err(into_unknown)?
                 {
-                    contents_written(&context, &mut written, notified);
+                    contents_written(&context, &mut written, notified && transfers.is_empty());
                 }
             }
             Event::PropertyNotify(event) => {
@@ -1036,7 +1044,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     .continue_transfer(event, &mut transfers)
                     .map_err(into_unknown)?
                 {
-                    contents_written(&context, &mut written, notified);
+                    contents_written(&context, &mut written, notified && transfers.is_empty());
                 }
             }
             Event::SelectionNotify(event) => {
@@ -1066,7 +1074,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     // immediately get a SelectionNotify with property set to 0,
                     // but following that, we also get a valid SelectionRequest
                     // from the clipboard manager.
-                    if written {
+                    if written && transfers.is_empty() {
                         handover_finished(&context, handover_state);
                     }
                 }
@@ -1167,11 +1175,9 @@ impl Clipboard {
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
 
-        // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
         let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
-        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(text_format_atoms);
+        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
 
         let result = self.inner.read(&format_atoms, selection)?;
 

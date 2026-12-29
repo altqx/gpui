@@ -1,5 +1,6 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, LineWrapperHandle, Pixels, SharedString, TextRun, TextSystem, px};
 use gpui_util::collections::FxHashMap;
+use smallvec::SmallVec;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -243,11 +244,20 @@ impl LineWrapper {
         truncation_affix: &str,
         truncate_from: TruncateFrom,
     ) -> Option<Range<usize>> {
+        self.truncation_range_for_runs(line, truncate_width, truncation_affix, &[], truncate_from)
+    }
+
+    fn truncation_range_for_runs(
+        &mut self,
+        line: &str,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &[TextRun],
+        truncate_from: TruncateFrom,
+    ) -> Option<Range<usize>> {
+        let mut widths = RunWidths::new(self, runs);
         let mut width = px(0.);
-        let suffix_width = truncation_affix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .fold(px(0.0), |a, x| a + x);
+        let suffix_width = widths.widest_affix_width(truncation_affix);
         let mut truncate_ix = 0;
 
         match truncate_from {
@@ -258,7 +268,7 @@ impl LineWrapper {
                         truncate_ix = ix + grapheme.len();
                     }
 
-                    width += self.width_for_grapheme(grapheme);
+                    width += widths.grapheme_width(ix, grapheme);
 
                     if width.floor() > truncate_width {
                         return Some(0..truncate_ix);
@@ -271,7 +281,7 @@ impl LineWrapper {
                         truncate_ix = ix;
                     }
 
-                    width += self.width_for_grapheme(grapheme);
+                    width += widths.grapheme_width(ix, grapheme);
 
                     if width.floor() > truncate_width {
                         return Some(trim_truncation_end(&line[..truncate_ix]).len()..line.len());
@@ -280,8 +290,8 @@ impl LineWrapper {
             }
             TruncateFrom::Middle => {
                 let total_width: Pixels = line
-                    .chars()
-                    .map(|character| self.width_for_char(character))
+                    .grapheme_indices(true)
+                    .map(|(ix, grapheme)| widths.grapheme_width(ix, grapheme))
                     .sum();
                 if total_width <= truncate_width {
                     return None;
@@ -298,7 +308,7 @@ impl LineWrapper {
                 let mut front_width = px(0.);
                 let mut front_end_ix = 0usize;
                 for (ix, grapheme) in line.grapheme_indices(true) {
-                    let grapheme_width = self.width_for_grapheme(grapheme);
+                    let grapheme_width = widths.grapheme_width(ix, grapheme);
                     if front_width + grapheme_width > front_budget {
                         break;
                     }
@@ -309,7 +319,7 @@ impl LineWrapper {
                 let mut back_width = px(0.);
                 let mut back_start_ix = line.len();
                 for (ix, grapheme) in line.grapheme_indices(true).rev() {
-                    let grapheme_width = self.width_for_grapheme(grapheme);
+                    let grapheme_width = widths.grapheme_width(ix, grapheme);
                     if back_width + grapheme_width > back_budget {
                         break;
                     }
@@ -328,7 +338,8 @@ impl LineWrapper {
         None
     }
 
-    /// Truncate a line of text to the given width with this wrapper's font and font size.
+    /// Truncate a line of text to the given width, measuring each run with its own font and any
+    /// text outside `runs` with this wrapper's font.
     pub fn truncate_line<'a>(
         &mut self,
         line: SharedString,
@@ -337,9 +348,13 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        if let Some(removed) =
-            self.truncation_range(&line, truncate_width, truncation_affix, truncate_from)
-        {
+        if let Some(removed) = self.truncation_range_for_runs(
+            &line,
+            truncate_width,
+            truncation_affix,
+            runs,
+            truncate_from,
+        ) {
             let result = SharedString::from(format!(
                 "{}{truncation_affix}{}",
                 &line[..removed.start],
@@ -360,7 +375,7 @@ impl LineWrapper {
     /// truncation point simultaneously. When text overflows on the last
     /// allowed line, it truncates there and appends the affix.
     ///
-    /// For `max_lines == 1`, this delegates to `truncate_line`.
+    /// For `max_lines == 1` and text without newlines, this delegates to `truncate_line`.
     pub fn truncate_wrapped_line<'a>(
         &mut self,
         text: SharedString,
@@ -370,7 +385,7 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        if max_lines <= 1 || truncate_from == TruncateFrom::Start {
+        if truncate_from == TruncateFrom::Start || (max_lines <= 1 && !text.contains('\n')) {
             return self.truncate_line(
                 text,
                 wrap_width * max_lines,
@@ -382,11 +397,10 @@ impl LineWrapper {
         if truncate_from == TruncateFrom::Middle {
             return self.truncate_line(text, wrap_width, truncation_affix, runs, truncate_from);
         }
+        let max_lines = max_lines.max(1);
 
-        let affix_width: Pixels = truncation_affix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .sum();
+        let mut widths = RunWidths::new(self, runs);
+        let affix_width = widths.widest_affix_width(truncation_affix);
 
         let mut width = px(0.);
         let mut line = 0usize;
@@ -430,7 +444,7 @@ impl LineWrapper {
                 continue;
             }
 
-            let grapheme_width = self.width_for_grapheme(grapheme);
+            let grapheme_width = widths.grapheme_width(ix, grapheme);
 
             if is_break && first_non_whitespace_ix.is_some() {
                 last_candidate_ix = ix;
@@ -464,7 +478,7 @@ impl LineWrapper {
                     last_candidate_ix = 0;
 
                     if let Some(ind) = indent {
-                        width += self.width_for_char(' ') * ind as f32;
+                        width += widths.base.width_for_char(' ') * ind as f32;
                     }
 
                     line += 1;
@@ -473,11 +487,12 @@ impl LineWrapper {
                         // A preferred break can carry several already-measured graphemes
                         // onto the last line. Recover its fitting prefix before truncating.
                         let mut prefix_width =
-                            self.width_for_char(' ') * indent.unwrap_or(0) as f32;
+                            widths.base.width_for_char(' ') * indent.unwrap_or(0) as f32;
                         for (offset, carried_grapheme) in
                             text[last_wrap_ix..ix + grapheme.len()].grapheme_indices(true)
                         {
-                            prefix_width += self.width_for_grapheme(carried_grapheme);
+                            prefix_width +=
+                                widths.grapheme_width(last_wrap_ix + offset, carried_grapheme);
                             if prefix_width + affix_width > wrap_width {
                                 break;
                             }
@@ -533,6 +548,65 @@ impl LineWrapper {
             .chars()
             .map(|character| self.width_for_char(character))
             .sum()
+    }
+}
+
+struct RunWidths<'a> {
+    base: &'a mut LineWrapper,
+    others: Vec<LineWrapperHandle>,
+    runs: SmallVec<[MeasuredRun; 4]>,
+}
+
+struct MeasuredRun {
+    end: usize,
+    other_ix: Option<usize>,
+}
+
+impl<'a> RunWidths<'a> {
+    fn new(base: &'a mut LineWrapper, runs: &[TextRun]) -> Self {
+        let text_system = base.text_system.clone();
+        let mut others: Vec<LineWrapperHandle> = Vec::new();
+        let mut end = 0;
+        let runs = runs
+            .iter()
+            .filter(|run| run.len > 0)
+            .map(|run| {
+                end += run.len;
+                let font_id = text_system.resolve_font(&run.font);
+                let other_ix = (font_id != base.font_id).then(|| {
+                    others
+                        .iter()
+                        .position(|other| other.font_id == font_id)
+                        .unwrap_or_else(|| {
+                            others.push(text_system.line_wrapper(run.font.clone(), base.font_size));
+                            others.len() - 1
+                        })
+                });
+                MeasuredRun { end, other_ix }
+            })
+            .collect();
+        Self { base, others, runs }
+    }
+
+    fn grapheme_width(&mut self, ix: usize, grapheme: &str) -> Pixels {
+        let run = self.runs.partition_point(|run| run.end <= ix);
+        match self.runs.get(run).and_then(|run| run.other_ix) {
+            Some(other_ix) => self.others[other_ix].width_for_grapheme(grapheme),
+            None => self.base.width_for_grapheme(grapheme),
+        }
+    }
+
+    fn widest_affix_width(&mut self, affix: &str) -> Pixels {
+        let uses_base = self.runs.is_empty() || self.runs.iter().any(|run| run.other_ix.is_none());
+        let base_width = if uses_base {
+            self.base.width_for_grapheme(affix)
+        } else {
+            px(0.)
+        };
+        self.others
+            .iter_mut()
+            .map(|other| other.width_for_grapheme(affix))
+            .fold(base_width, Pixels::max)
     }
 }
 
@@ -1783,6 +1857,17 @@ mod tests {
             "Should end with ellipsis since there's more content: '{}'",
             truncated
         );
+
+        let runs = generate_test_runs(&["a\nb".len()]);
+        let (truncated, _) = wrapper.truncate_wrapped_line(
+            "a\nb".into(),
+            wrap_width,
+            1,
+            "\u{2026}",
+            &runs,
+            TruncateFrom::End,
+        );
+        assert_eq!(truncated.as_ref(), "a\u{2026}");
     }
 
     #[test]

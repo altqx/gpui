@@ -1409,6 +1409,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// display. Calls may be spurious. The callback runs on the main thread
     /// outside of any window update.
     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
+    fn on_keyboard_grab(&self, _callback: Box<dyn FnMut()>) {}
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
@@ -3556,6 +3557,9 @@ impl ClipboardItem {
                 if let ClipboardEntry::ExternalPaths(paths) = entry {
                     for path in &paths.0 {
                         use std::fmt::Write as _;
+                        if !answer.is_empty() {
+                            answer.push('\n');
+                        }
                         _ = write!(answer, "{}", path.display());
                     }
                 }
@@ -3760,13 +3764,14 @@ fn decode_animated_frames<'a>(
                 frames.push(frame);
             }
             Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
+                log::debug!("Stopped reading {format_name} frames at a decode error: {err}");
+                break;
             }
         }
     }
 
     if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
+        anyhow::bail!("{format_name} could not be decoded: no frame before the first error");
     }
 
     Ok(frames)
@@ -4007,6 +4012,34 @@ mod image_tests {
         for pixel in bytes.chunks_exact(4) {
             assert_eq!(pixel, &[0xF8, 0xBD, 0x38, 0xFF]);
         }
+    }
+
+    #[test]
+    fn a_gif_cut_off_before_its_trailer_keeps_its_whole_frames() {
+        let mut bytes = Vec::new();
+        image::codecs::gif::GifEncoder::new(&mut bytes)
+            .encode_frames((0..2).map(|_| Frame::new(RgbaImage::new(1, 1))))
+            .unwrap();
+        assert_eq!(bytes.pop(), Some(0x3B));
+
+        let image = Image::from_bytes(ImageFormat::Gif, bytes);
+        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+
+        assert_eq!(render_image.frame_count(), 2);
+    }
+
+    #[test]
+    fn copied_paths_paste_as_one_line_each() {
+        let item = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(crate::ExternalPaths(
+                ["a.ass", "b.ass"]
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
+            ))],
+        };
+
+        assert_eq!(item.text().as_deref(), Some("a.ass\nb.ass"));
     }
 
     #[test]

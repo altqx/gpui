@@ -649,6 +649,8 @@ impl DirectWriteState {
                 ..Default::default()
             });
         }
+        let is_rtl = is_right_to_left_paragraph(text);
+        let max_width = if is_rtl { 0.0 } else { f32::INFINITY };
         unsafe {
             self.layout_line_scratch.clear();
             self.layout_line_scratch.extend(text.encode_utf16());
@@ -678,12 +680,16 @@ impl DirectWriteState {
                 if let Some(tab_interval) = tab_interval {
                     format.SetIncrementalTabStop(tab_interval.as_f32())?;
                 }
+                if is_rtl {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                }
 
                 let layout = if self.whole_pixel_advances {
                     components.factory.CreateGdiCompatibleTextLayout(
                         text_wide,
                         &format,
-                        f32::INFINITY,
+                        max_width,
                         f32::INFINITY,
                         1.0,
                         None,
@@ -693,7 +699,7 @@ impl DirectWriteState {
                     components.factory.CreateTextLayout(
                         text_wide,
                         &format,
-                        f32::INFINITY,
+                        max_width,
                         f32::INFINITY,
                     )?
                 };
@@ -763,8 +769,19 @@ impl DirectWriteState {
                 0.0,
                 0.0,
             )?;
-            let width = px(renderer_context.width);
-            let runs = renderer_context.finish_runs();
+            let left = if is_rtl {
+                let runs = renderer_context.text_system.run_order_scratch.iter();
+                runs.map(|(left, _)| *left).fold(0.0, f32::min)
+            } else {
+                0.0
+            };
+            let width = px(renderer_context.width - left);
+            let mut runs = renderer_context.finish_runs();
+            if is_rtl {
+                for run in &mut runs {
+                    run.glyphs.translate(0, px(-left));
+                }
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -1451,7 +1468,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         clientdrawingcontext: *const ::core::ffi::c_void,
         baselineoriginx: f32,
         _baselineoriginy: f32,
-        _measuringmode: DWRITE_MEASURING_MODE,
+        measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
         glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _clientdrawingeffect: windows::core::Ref<windows::core::IUnknown>,
@@ -1489,7 +1506,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
-            let mut glyphs = ShapedGlyphs::default();
+            let mut glyphs = Vec::new();
             let mut run_left = f32::INFINITY;
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
@@ -1523,6 +1540,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 run_left = run_left.min(metrics.left);
             }
             if !glyphs.is_empty() {
+                if glyphrun.bidiLevel % 2 == 1 {
+                    glyphs.reverse();
+                }
+                let glyphs = ShapedGlyphs::from_vec(glyphs);
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
@@ -1573,6 +1594,16 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 }
             };
             let baselineoriginx = snap(baselineoriginx);
+            let mut rtl_origins = Vec::new();
+            if is_rtl {
+                let mut pen = baselineoriginx;
+                for (glyph_idx, glyph_advance) in glyph_advances.iter().enumerate() {
+                    let factory = &context.components.factory;
+                    let origin = glyph_origin(factory, glyphrun, glyph_idx, measuringmode, pen)?;
+                    rtl_origins.push(snap(origin));
+                    pen -= snap(*glyph_advance);
+                }
+            }
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
@@ -1580,11 +1611,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     color_font && is_color_glyph(font_face, id, &context.components.factory);
                 let glyph_advance = snap(glyph_advances[glyph_idx]);
                 let offset = glyph_offsets[glyph_idx];
-                let advance_offset = snap(offset.advanceOffset);
                 let x = if is_rtl {
-                    baselineoriginx - advance - glyph_advance - advance_offset
+                    rtl_origins[glyph_idx]
                 } else {
-                    baselineoriginx + advance + advance_offset
+                    baselineoriginx + advance + snap(offset.advanceOffset)
                 };
                 let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
                 advance += glyph_advance;
@@ -1664,6 +1694,28 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             "DrawInlineObject unimplemented",
         ))
     }
+}
+
+fn glyph_origin(
+    factory: &IDWriteFactory5,
+    glyph_run: &DWRITE_GLYPH_RUN,
+    glyph_idx: usize,
+    measuring_mode: DWRITE_MEASURING_MODE,
+    pen: f32,
+) -> windows::core::Result<f32> {
+    // SAFETY: the windows crate returns one origin by value, so the run must hold exactly one glyph.
+    let origin = unsafe {
+        let single = DWRITE_GLYPH_RUN {
+            fontFace: std::ptr::read(&glyph_run.fontFace),
+            glyphCount: 1,
+            glyphIndices: glyph_run.glyphIndices.add(glyph_idx),
+            glyphAdvances: glyph_run.glyphAdvances.add(glyph_idx),
+            glyphOffsets: glyph_run.glyphOffsets.add(glyph_idx),
+            ..*glyph_run
+        };
+        factory.ComputeGlyphOrigins2(&single, measuring_mode, Vector2 { X: pen, Y: 0.0 }, None)?
+    };
+    Ok(origin.X)
 }
 
 /// Interprets an optional DirectWrite array pointer as a slice, treating a
@@ -1938,11 +1990,7 @@ fn is_color_glyph(
             Vector2::default(),
             &glyph_run as _,
             None,
-            DWRITE_GLYPH_IMAGE_FORMATS_COLR
-                | DWRITE_GLYPH_IMAGE_FORMATS_SVG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PNG
-                | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8,
+            DWRITE_GLYPH_IMAGE_FORMATS_COLR,
             DWRITE_MEASURING_MODE_NATURAL,
             None,
             0,
@@ -1954,7 +2002,10 @@ fn is_color_glyph(
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
 fn is_line_separator(character: char) -> bool {
-    matches!(character, '\u{2028}' | '\u{2029}')
+    matches!(
+        character,
+        '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 #[cfg(test)]
@@ -2230,6 +2281,39 @@ mod tests {
         check_unicode_separator_cursor('\u{2029}')
     }
 
+    #[test]
+    fn mandatory_breaks_keep_text_on_one_baseline() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for separator in ['\u{b}', '\u{c}', '\r', '\u{85}'] {
+            let text = ["a", "b", "c", "d", "e", "f"].join(&separator.to_string());
+            let layout = system.layout_line(
+                &text,
+                px(16.0),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            );
+            let letters: Vec<_> = layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| !text[glyph.index..].starts_with(separator))
+                .map(|glyph| glyph.position.x)
+                .collect();
+            assert_eq!(letters.len(), 6, "{separator:?}");
+            assert!(
+                letters.windows(2).all(|pair| pair[0] < pair[1]),
+                "{separator:?}: {letters:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn check_unicode_separator_cursor(separator: char) -> Result<()> {
         let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
         let font = Font {
@@ -2377,7 +2461,7 @@ mod tests {
     }
 
     #[test]
-    fn current_arabic_combining_mark_offset() -> Result<()> {
+    fn arabic_combining_mark_offset_matches_directwrite() -> Result<()> {
         let system = DirectWriteTextSystem::new()?;
         let font_id = system.font_id(&Font {
             family: "Times New Roman".into(),
@@ -2415,10 +2499,8 @@ mod tests {
         assert_eq!(base.id, base_id);
         assert_ne!(mark.id, base_id);
         let offset = mark.position.x - base.position.x;
-        // This records the current, incorrect placement. Once fixed, expect
-        // 1.0625 DIPs, the offset DirectWrite's ComputeGlyphOrigins reports.
         assert!(
-            (offset - px(4.375)).abs() < px(0.1),
+            (offset - px(1.0625)).abs() < px(0.1),
             "mark offset: {offset:?}"
         );
         Ok(())
@@ -2436,14 +2518,17 @@ mod tests {
             .layout_line("    ", font_size, &[FontRun { font_id, len: 4 }])
             .width;
         // Each case lists the logical character positions in left-to-right visual
-        // order. Lines have a left-to-right base direction.
+        // order.
         for (text, visual_char_order) in [
             ("abc", vec![0, 1, 2]),
             ("שלום", vec![3, 2, 1, 0]),
             ("ab שלום cd", vec![0, 1, 2, 6, 5, 4, 3, 7, 8, 9]),
-            ("שלום abc", vec![3, 2, 1, 0, 4, 5, 6, 7]),
+            ("שלום abc", vec![5, 6, 7, 4, 3, 2, 1, 0]),
+            ("שלום.", vec![4, 3, 2, 1, 0]),
+            ("ab שלום.", vec![0, 1, 2, 6, 5, 4, 3, 7]),
             ("aאבb", vec![0, 2, 1, 3]),
             ("a\tאב\tb", vec![0, 1, 3, 2, 4, 5]),
+            ("א\t\tב", vec![3, 2, 1, 0]),
         ] {
             let layout = platform_text_system.layout_line(
                 text,

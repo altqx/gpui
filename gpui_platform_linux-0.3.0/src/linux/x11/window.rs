@@ -305,6 +305,7 @@ pub struct Callbacks {
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     display_changed: Option<Box<dyn FnMut()>>,
+    keyboard_grab: Option<Box<dyn FnMut()>>,
     should_close: Option<Box<dyn FnMut() -> bool>>,
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
@@ -322,8 +323,9 @@ pub struct X11WindowState {
     visual_id: u32,
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
+    own_colormap: Option<xproto::Colormap>,
     bounds: Bounds<Pixels>,
-    hint_bounds: Bounds<DevicePixels>,
+    restore_bounds: Bounds<DevicePixels>,
     explicit_position: bool,
     min_size: Option<Size<Pixels>>,
     scale_factor: f32,
@@ -340,12 +342,14 @@ pub struct X11WindowState {
     mapped: bool,
     override_redirect: bool,
     focus_on_map: bool,
+    focused_before_popup: Option<xproto::Window>,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
     hovered: bool,
     force_render_after_recovery: bool,
+    presentation_failed: bool,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
@@ -373,13 +377,24 @@ impl X11WindowState {
         !self.hidden && self.maximized_vertical && self.maximized_horizontal
     }
 
+    fn filled_window_bounds(&self) -> Option<WindowBounds> {
+        let restore_bounds = self.restore_bounds.to_pixels(self.scale_factor);
+        if self.fullscreen {
+            Some(WindowBounds::Fullscreen(restore_bounds))
+        } else if self.maximized_vertical && self.maximized_horizontal {
+            Some(WindowBounds::Maximized(restore_bounds))
+        } else {
+            None
+        }
+    }
+
     fn normal_hints(&self) -> WmSizeHints {
         normal_hints(
-            self.hint_bounds,
+            self.restore_bounds,
             self.explicit_position,
             self.min_size
                 .map(|size| size.to_device_pixels(self.scale_factor)),
-            (!self.is_resizable).then_some(self.hint_bounds.size),
+            (!self.is_resizable).then_some(self.restore_bounds.size),
             self.renderer
                 .as_ref()
                 .map(|renderer| renderer.max_texture_size()),
@@ -482,6 +497,42 @@ where
         .with_context(failure_context)
 }
 
+fn free_window_resources(
+    xcb: &XCBConnection,
+    counter: sync::Counter,
+    own_colormap: Option<xproto::Colormap>,
+) {
+    sync::destroy_counter(xcb, counter)
+        .map(|cookie| cookie.ignore_error())
+        .map_err(handle_connection_error)
+        .log_err();
+    if let Some(colormap) = own_colormap {
+        xcb.free_colormap(colormap)
+            .map(|cookie| cookie.ignore_error())
+            .map_err(handle_connection_error)
+            .log_err();
+    }
+    xcb_flush(xcb);
+}
+
+fn set_input_focus(xcb: &XCBConnection, x_window: xproto::Window) {
+    check_reply(
+        || "X11 SetInputFocus failed",
+        xcb.set_input_focus(
+            xproto::InputFocus::PARENT,
+            x_window,
+            xproto::Time::CURRENT_TIME,
+        ),
+    )
+    .log_err();
+}
+
+fn input_focus(xcb: &XCBConnection) -> Option<xproto::Window> {
+    get_reply(|| "X11 GetInputFocus failed", xcb.get_input_focus())
+        .log_err()
+        .map(|reply| reply.focus)
+}
+
 /// Sets or clears the ICCCM WM_HINTS urgency flag, preserving the other hints.
 ///
 /// Clearing when the flag isn't set is skipped: writing it back would create a
@@ -575,6 +626,8 @@ impl X11WindowState {
         };
         log::info!("Using {:?}", visual);
 
+        let sync_request_counter = xcb.generate_id()?;
+
         let colormap = if visual.colormap != 0 {
             visual.colormap
         } else {
@@ -586,6 +639,7 @@ impl X11WindowState {
             )?;
             id
         };
+        let own_colormap = (visual.colormap == 0).then_some(colormap);
 
         let win_aux = xproto::CreateWindowAux::new()
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
@@ -616,7 +670,7 @@ impl X11WindowState {
             bounds.origin = Default::default();
         }
 
-        check_reply(
+        let created = check_reply(
             || {
                 format!(
                     "X11 CreateWindow failed. depth: {}, x_window: {}, visual_set.root: {}, bounds.origin.x.0: {}, bounds.origin.y.0: {}, bounds.size.width.0: {}, bounds.size.height.0: {}",
@@ -642,7 +696,11 @@ impl X11WindowState {
                 visual.id,
                 &win_aux,
             ),
-        )?;
+        );
+        if created.is_err() {
+            free_window_resources(xcb, sync_request_counter, own_colormap);
+        }
+        created?;
 
         // Collect errors during setup, so that window can be destroyed on failure.
         let setup_result = maybe!({
@@ -782,7 +840,6 @@ impl X11WindowState {
                 || "X11 sync protocol initialize failed.",
                 sync::initialize(xcb, 3, 1),
             )?;
-            let sync_request_counter = xcb.generate_id()?;
             check_reply(
                 || "X11 sync CreateCounter failed.",
                 sync::create_counter(xcb, sync_request_counter, sync::Int64 { lo: 0, hi: 0 }),
@@ -927,8 +984,9 @@ impl X11WindowState {
                 x_root_window: visual_set.root,
                 x_screen_index,
                 visual_id: visual.id,
+                own_colormap,
                 bounds: bounds.to_pixels(scale_factor),
-                hint_bounds: bounds,
+                restore_bounds: bounds,
                 explicit_position,
                 min_size: params.window_min_size,
                 scale_factor,
@@ -940,6 +998,7 @@ impl X11WindowState {
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
                 force_render_after_recovery: false,
+                presentation_failed: false,
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
@@ -947,6 +1006,7 @@ impl X11WindowState {
                 mapped: false,
                 override_redirect: params.kind == WindowKind::PopUp,
                 focus_on_map: params.focus && params.kind == WindowKind::PopUp,
+                focused_before_popup: None,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -965,8 +1025,9 @@ impl X11WindowState {
             check_reply(
                 || "X11 DestroyWindow failed while cleaning it up after setup failure.",
                 xcb.destroy_window(x_window),
-            )?;
-            xcb_flush(xcb);
+            )
+            .log_err();
+            free_window_resources(xcb, sync_request_counter, own_colormap);
         }
 
         setup_result
@@ -991,16 +1052,13 @@ impl Drop for X11Window {
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
 
-        maybe!({
-            check_reply(
-                || "X11 DestroyWindow failure.",
-                self.0.xcb.destroy_window(self.0.x_window),
-            )?;
-            xcb_flush(&self.0.xcb);
-
-            anyhow::Ok(())
-        })
+        self.hand_back_focus(&state);
+        check_reply(
+            || "X11 DestroyWindow failure.",
+            self.0.xcb.destroy_window(self.0.x_window),
+        )
         .log_err();
+        free_window_resources(&self.0.xcb, state.counter_id, state.own_colormap);
         let client = state.client.clone();
         let executor = state.executor.clone();
         drop(state);
@@ -1020,15 +1078,35 @@ enum WmHintPropertyState {
 
 impl X11Window {
     fn take_input_focus(&self) {
-        check_reply(
-            || "X11 SetInputFocus failed",
-            self.0.xcb.set_input_focus(
-                xproto::InputFocus::PARENT,
-                self.0.x_window,
-                xproto::Time::CURRENT_TIME,
-            ),
-        )
-        .log_err();
+        let mut state = self.0.state.borrow_mut();
+        if state.override_redirect && state.focused_before_popup.is_none() {
+            state.focused_before_popup =
+                input_focus(&self.0.xcb).filter(|focused| *focused != self.0.x_window);
+        }
+        set_input_focus(&self.0.xcb, self.0.x_window);
+    }
+
+    fn hand_back_focus(&self, state: &X11WindowState) {
+        let Some(client) = state.client.get_client() else {
+            return;
+        };
+        let client = client.0.borrow();
+        for window in client
+            .windows
+            .values()
+            .filter(|window| window.x_window != self.0.x_window)
+        {
+            let mut other = window.state.borrow_mut();
+            if other.focused_before_popup == Some(self.0.x_window) {
+                other.focused_before_popup = state.focused_before_popup;
+            }
+        }
+        if let Some(previous) = state.focused_before_popup
+            && client.windows.contains_key(&previous)
+            && input_focus(&self.0.xcb) == Some(self.0.x_window)
+        {
+            set_input_focus(&self.0.xcb, previous);
+        }
     }
 
     fn move_to(&self, origin: Point<Pixels>) {
@@ -1036,7 +1114,7 @@ impl X11Window {
         let x = (f32::from(origin.x) * state.scale_factor).round() as i32;
         let y = (f32::from(origin.y) * state.scale_factor).round() as i32;
         state.explicit_position = true;
-        state.hint_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
+        state.restore_bounds.origin = Point::new(DevicePixels(x), DevicePixels(y));
         check_reply(
             || "X11 change of WM_SIZE_HINTS failed",
             state
@@ -1284,10 +1362,7 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
-    fn set_wm_properties(
-        &self,
-        mut state: std::cell::RefMut<X11WindowState>,
-    ) -> anyhow::Result<()> {
+    fn net_wm_state(&self, state: &X11WindowState) -> anyhow::Result<Vec<xproto::Atom>> {
         let reply = get_reply(
             || "X11 GetProperty for _NET_WM_STATE failed.",
             self.xcb.get_property(
@@ -1300,10 +1375,30 @@ impl X11WindowStatePtr {
             ),
         )?;
 
-        let atoms = reply
+        Ok(reply
             .value
             .chunks_exact(4)
-            .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect())
+    }
+
+    fn has_normal_size(&self, state: &X11WindowState) -> anyhow::Result<bool> {
+        let filled = [
+            state.atoms._NET_WM_STATE_FULLSCREEN,
+            state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        ];
+        Ok(!self
+            .net_wm_state(state)?
+            .iter()
+            .any(|atom| filled.contains(atom)))
+    }
+
+    fn set_wm_properties(
+        &self,
+        mut state: std::cell::RefMut<X11WindowState>,
+    ) -> anyhow::Result<()> {
+        let atoms = self.net_wm_state(&state)?;
 
         let was_active = state.active;
         let was_maximized = state.maximized_vertical && state.maximized_horizontal;
@@ -1385,6 +1480,7 @@ impl X11WindowStatePtr {
             // so every frame request must rebuild stale atlas references after recovery.
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
+            request_frame_options.require_presentation |= self.state.borrow().presentation_failed;
             self.frame_clock
                 .run_frame(started, || fun(request_frame_options));
             self.callbacks.borrow_mut().request_frame = Some(fun);
@@ -1501,6 +1597,39 @@ impl X11WindowStatePtr {
         true
     }
 
+    pub(crate) fn refresh_display(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(display) = X11Display::containing(
+                &self.xcb,
+                state.scale_factor,
+                state.x_screen_index,
+                state.bounds.center(),
+            )
+            .log_err() else {
+                return;
+            };
+            state.display = Rc::new(display);
+        }
+        self.report_display_changed();
+    }
+
+    fn report_display_changed(&self) {
+        let callback = self.callbacks.borrow_mut().display_changed.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().display_changed = Some(fun);
+        }
+    }
+
+    pub(crate) fn report_keyboard_grab(&self) {
+        let callback = self.callbacks.borrow_mut().keyboard_grab.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().keyboard_grab = Some(fun);
+        }
+    }
+
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
         let (is_resize, content_size, scale_factor, display_changed) = {
             let mut state = self.state.borrow_mut();
@@ -1510,7 +1639,9 @@ impl X11WindowStatePtr {
                 || logical_bounds.size.height != state.bounds.size.height;
 
             state.bounds = logical_bounds;
-            state.hint_bounds = bounds.map(DevicePixels);
+            if self.has_normal_size(&state)? {
+                state.restore_bounds = bounds.map(DevicePixels);
+            }
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
@@ -1533,11 +1664,7 @@ impl X11WindowStatePtr {
         };
 
         if display_changed {
-            let callback = self.callbacks.borrow_mut().display_changed.take();
-            if let Some(mut fun) = callback {
-                fun();
-                self.callbacks.borrow_mut().display_changed = Some(fun);
-            }
+            self.report_display_changed();
         }
 
         let mut callbacks = self.callbacks.borrow_mut();
@@ -1627,17 +1754,15 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            WindowBounds::Windowed(state.bounds)
-        }
+        state
+            .filled_window_bounds()
+            .unwrap_or(WindowBounds::Windowed(state.bounds))
     }
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+        if let Some(filled) = state.filled_window_bounds() {
+            filled
         } else {
             let mut bounds = state.bounds;
             let [left, right, top, bottom] = state.last_insets;
@@ -1670,7 +1795,7 @@ impl PlatformWindow for X11Window {
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
-        state.hint_bounds.size = size;
+        state.restore_bounds.size = size;
         if !state.is_resizable || state.explicit_position {
             check_reply(
                 || "X11 change of WM_SIZE_HINTS failed",
@@ -1748,7 +1873,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn toggle_fullscreen_on(&self, display: DisplayId) {
-        let (target, on_target, fullscreen, atom) = {
+        let (target, on_target, placed, fullscreen, atom) = {
             let state = self.0.state.borrow();
             let target = X11Display::monitors(
                 &self.0.xcb,
@@ -1768,6 +1893,7 @@ impl PlatformWindow for X11Window {
             (
                 target,
                 current == Some(display),
+                state.mapped || state.explicit_position,
                 state.fullscreen,
                 state.atoms._NET_WM_STATE_FULLSCREEN,
             )
@@ -1786,7 +1912,9 @@ impl PlatformWindow for X11Window {
             )
             .log_err();
         }
-        self.move_to(target.bounds().origin);
+        if !(on_target && placed) {
+            self.move_to(target.bounds().origin);
+        }
         self.set_wm_hints(
             || "X11 SendEvent to fullscreen a window failed.",
             WmHintPropertyState::Add,
@@ -1906,6 +2034,7 @@ impl PlatformWindow for X11Window {
                 )
                 .log_err();
         } else {
+            drop(state);
             self.take_input_focus();
         }
         xcb_flush(&self.0.xcb);
@@ -1973,7 +2102,9 @@ impl PlatformWindow for X11Window {
         });
         let data = wm_class(
             std::env::var("RESOURCE_NAME").ok(),
-            std::env::args().next(),
+            std::env::args_os()
+                .next()
+                .map(|argv0| argv0.to_string_lossy().into_owned()),
             app_name.as_deref().unwrap_or(app_id),
         );
 
@@ -2139,6 +2270,10 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().display_changed = Some(callback);
     }
 
+    fn on_keyboard_grab(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().keyboard_grab = Some(callback);
+    }
+
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
     }
@@ -2204,7 +2339,7 @@ impl PlatformWindow for X11Window {
             return;
         }
 
-        renderer.draw(scene);
+        inner.presentation_failed = !renderer.draw(scene);
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;

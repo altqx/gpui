@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use smallvec::SmallVec;
 
 use crate::{
-    Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
+    Anchor, AnyElement, App, Axis, Bounds, Decorations, Display, Edges, Element, GlobalElementId,
     InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
     point, px,
 };
@@ -178,24 +178,32 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
+        let frame = viewport_without_client_shadow(window);
+        let mut limits = frame;
+        if children_bounds.size.width > frame.size.width {
+            limits.origin.x = px(0.);
+            limits.size.width = window.viewport_size().width;
+        }
+        if children_bounds.size.height > frame.size.height {
+            limits.origin.y = px(0.);
+            limits.size.height = window.viewport_size().height;
+        }
+        let flip_offset = |offset: Point<Pixels>, axis: Axis| match axis {
+            Axis::Horizontal => point(-offset.x, offset.y),
+            Axis::Vertical => point(offset.x, -offset.y),
         };
 
         if let Placement::Attached { target, mut corner } = self.placement {
             // Compare against the window edges, not the snap margin, so an element that
-            // already fits doesn't move. The client inset doesn't count as room either,
-            // since on Linux it's the window's transparent shadow.
-            let visible = limits.inset(window.client_inset.unwrap_or(px(0.)));
+            // already fits doesn't move.
             let overflow_along = |bounds: Bounds<Pixels>, axis: Axis| match axis {
                 Axis::Horizontal => {
-                    (visible.left() - bounds.left()).max(px(0.))
-                        + (bounds.right() - visible.right()).max(px(0.))
+                    (frame.left() - bounds.left()).max(px(0.))
+                        + (bounds.right() - frame.right()).max(px(0.))
                 }
                 Axis::Vertical => {
-                    (visible.top() - bounds.top()).max(px(0.))
-                        + (bounds.bottom() - visible.bottom()).max(px(0.))
+                    (frame.top() - bounds.top()).max(px(0.))
+                        + (bounds.bottom() - frame.bottom()).max(px(0.))
                 }
             };
             let mut anchor = self.anchor;
@@ -211,10 +219,7 @@ impl Element for Anchored {
 
                 let flipped_corner = corner.other_side_along(axis);
                 let flipped_anchor = anchor.other_side_along(axis);
-                let flipped_offset = match axis {
-                    Axis::Horizontal => point(-offset.x, offset.y),
-                    Axis::Vertical => point(offset.x, -offset.y),
-                };
+                let flipped_offset = flip_offset(offset, axis);
                 let (_, flipped) = self.position_mode.get_position_and_bounds(
                     Some(target.corner(flipped_corner)),
                     flipped_anchor,
@@ -231,23 +236,30 @@ impl Element for Anchored {
             }
         } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
             let mut anchor = self.anchor;
+            let mut offset = self.offset.unwrap_or_default();
 
-            if desired.left() < limits.left() || desired.right() > limits.right() {
+            if side_along(anchor, Axis::Horizontal) != Ordering::Equal
+                && (desired.left() < limits.left() || desired.right() > limits.right())
+            {
+                let flipped_offset = flip_offset(offset, Axis::Horizontal);
                 let switched = Bounds::from_anchor_and_size(
                     anchor.other_side_along(Axis::Horizontal),
-                    origin,
+                    origin + flipped_offset,
                     children_bounds.size,
                 );
                 if !(switched.left() < limits.left() || switched.right() > limits.right()) {
                     anchor = anchor.other_side_along(Axis::Horizontal);
+                    offset = flipped_offset;
                     desired = switched
                 }
             }
 
-            if desired.top() < limits.top() || desired.bottom() > limits.bottom() {
+            if side_along(anchor, Axis::Vertical) != Ordering::Equal
+                && (desired.top() < limits.top() || desired.bottom() > limits.bottom())
+            {
                 let switched = Bounds::from_anchor_and_size(
                     anchor.other_side_along(Axis::Vertical),
-                    origin,
+                    origin + flip_offset(offset, Axis::Vertical),
                     children_bounds.size,
                 );
                 if !(switched.top() < limits.top() || switched.bottom() > limits.bottom()) {
@@ -256,29 +268,27 @@ impl Element for Anchored {
             }
         }
 
-        let client_inset = window.client_inset.unwrap_or(px(0.));
         let edges = match self.fit_mode {
             AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
             _ => Edges::default(),
-        }
-        .map(|edge| *edge + client_inset);
+        };
 
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
         if desired.right() > limits.right() {
-            desired.origin.x -= desired.right() - limits.right() + edges.right;
+            desired.origin.x -= desired.right() - frame.right() + edges.right;
         }
         if desired.left() < limits.left() {
-            desired.origin.x = limits.origin.x + edges.left;
+            desired.origin.x = frame.origin.x + edges.left;
         }
 
         // Snap the vertical edges of the anchored element to the vertical edges of the window if
         // its vertical bounds overflow, aligning to the top if it is taller than the limits.
         if desired.bottom() > limits.bottom() {
-            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
+            desired.origin.y -= desired.bottom() - frame.bottom() + edges.bottom;
         }
         if desired.top() < limits.top() {
-            desired.origin.y = limits.origin.y + edges.top;
+            desired.origin.y = frame.origin.y + edges.top;
         }
 
         let offset = desired.origin - bounds.origin;
@@ -305,6 +315,22 @@ impl Element for Anchored {
             child.paint(window, cx);
         }
     }
+}
+
+fn viewport_without_client_shadow(window: &Window) -> Bounds<Pixels> {
+    let viewport = window.viewport_size();
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return Bounds::new(Point::default(), viewport);
+    };
+    let inset = window.client_inset().unwrap_or_default();
+    let inset_unless = |tiled: bool| if tiled { px(0.) } else { inset };
+    Bounds::from_corners(
+        point(inset_unless(tiling.left), inset_unless(tiling.top)),
+        point(
+            viewport.width - inset_unless(tiling.right),
+            viewport.height - inset_unless(tiling.bottom),
+        ),
+    )
 }
 
 /// Which side of a box `anchor` is on along `axis`. `Less` is left or top, `Equal` is the
@@ -373,12 +399,13 @@ impl AnchoredPositionMode {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Anchor, Bounds, Context, Pixels, PlatformInput, Point, TestAppContext, Window, deferred,
-        div, point, prelude::*, px, size,
+        Anchor, Bounds, Context, Decorations, Pixels, PlatformInput, Point, Size, TestAppContext,
+        Tiling, Window, deferred, div, point, prelude::*, px, size,
     };
 
     struct AnchoredTestView {
         position: Point<Pixels>,
+        menu_size: Size<Pixels>,
     }
 
     impl Render for AnchoredTestView {
@@ -398,8 +425,8 @@ mod tests {
                                     div()
                                         .id("menu")
                                         .debug_selector(|| "MENU".into())
-                                        .w(px(200.))
-                                        .h(px(300.)),
+                                        .w(self.menu_size.width)
+                                        .h(self.menu_size.height),
                                 ),
                         )
                         .with_priority(1),
@@ -412,6 +439,7 @@ mod tests {
     fn test_anchored_position_without_scroll(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
             position: point(px(100.), px(100.)),
+            menu_size: size(px(200.), px(300.)),
         });
 
         cx.run_until_parked();
@@ -431,6 +459,7 @@ mod tests {
     fn test_anchored_position_when_scrolled(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
             position: point(px(100.), px(100.)),
+            menu_size: size(px(200.), px(300.)),
         });
 
         cx.run_until_parked();
@@ -463,6 +492,7 @@ mod tests {
     fn test_anchored_snaps_to_window(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
             position: point(px(100.), px(500.)),
+            menu_size: size(px(200.), px(300.)),
         });
 
         cx.run_until_parked();
@@ -478,8 +508,49 @@ mod tests {
         assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
     }
 
+    #[gpui::test]
+    fn test_anchored_stays_out_of_the_client_shadow(cx: &mut TestAppContext) {
+        let client = |tiling| Decorations::Client { tiling };
+        let viewport = size(px(800.), px(600.));
+        let menu = Bounds::new(point(px(590.), px(100.)), size(px(200.), px(300.)));
+        let backdrop = Bounds::new(Point::default(), viewport);
+        for (decorations, requested, expected_origin) in [
+            (client(Tiling::default()), menu, point(px(580.), px(100.))),
+            (client(Tiling::tiled()), menu, menu.origin),
+            (Decorations::Server, menu, menu.origin),
+            (client(Tiling::default()), backdrop, backdrop.origin),
+        ] {
+            let window = cx.open_window(viewport, |_, _| AnchoredTestView {
+                position: requested.origin,
+                menu_size: requested.size,
+            });
+            cx.test_window(window.into())
+                .simulate_decorations_change(decorations);
+            window
+                .update(cx, |_, window, _| {
+                    window.set_client_inset(px(20.));
+                    window.refresh();
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            let menu_bounds = window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds.get("MENU").copied()
+                })
+                .unwrap()
+                .expect("MENU debug bounds not found");
+
+            assert_eq!(
+                menu_bounds.origin, expected_origin,
+                "decorations: {decorations:?}"
+            );
+        }
+    }
+
     struct LocalTestView {
         parent_origin: Point<Pixels>,
+        offset: Point<Pixels>,
     }
 
     impl Render for LocalTestView {
@@ -493,6 +564,7 @@ mod tests {
                         super::anchored()
                             .position_mode(super::AnchoredPositionMode::Local)
                             .position(point(px(20.), px(20.)))
+                            .offset(self.offset)
                             .anchor(Anchor::TopRight)
                             .child(
                                 div()
@@ -507,14 +579,29 @@ mod tests {
 
     #[gpui::test]
     fn test_anchored_local_position_switches_anchor_in_place(cx: &mut TestAppContext) {
-        for (parent_origin, expected_origin) in [
-            (point(px(500.), px(100.)), point(px(320.), px(120.))),
+        let no_offset = Point::default();
+        for (parent_origin, offset, expected_origin) in [
+            (
+                point(px(500.), px(100.)),
+                no_offset,
+                point(px(320.), px(120.)),
+            ),
             // The menu would stick out past the left edge, so it opens to the right of the
             // same point instead.
-            (point(px(100.), px(100.)), point(px(120.), px(120.))),
+            (
+                point(px(100.), px(100.)),
+                no_offset,
+                point(px(120.), px(120.)),
+            ),
+            (
+                point(px(100.), px(100.)),
+                point(px(-10.), px(4.)),
+                point(px(130.), px(124.)),
+            ),
         ] {
             let window = cx.open_window(size(px(800.), px(600.)), |_, _| LocalTestView {
                 parent_origin,
+                offset,
             });
 
             cx.run_until_parked();

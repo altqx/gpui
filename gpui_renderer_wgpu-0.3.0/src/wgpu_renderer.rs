@@ -1286,6 +1286,14 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let presented = self.try_draw(scene);
+        if !presented && let Some(core) = self.core_mut() {
+            core.forget_skipped_video_frames(scene);
+        }
+        presented
+    }
+
+    fn try_draw(&mut self, scene: &Scene) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1544,6 +1552,16 @@ impl TextureReadback {
 }
 
 impl WgpuRendererCore {
+    fn forget_skipped_video_frames(&mut self, scene: &Scene) {
+        for paint in &scene.video_frames {
+            if let Some(entry) = self.resources.video_surfaces.get_mut(&paint.surface_id)
+                && entry.generation != Some(paint.frame.generation)
+            {
+                entry.generation = None;
+            }
+        }
+    }
+
     fn new(
         context: &WgpuContext,
         atlas: Arc<WgpuAtlas>,
@@ -2433,7 +2451,7 @@ impl WgpuRendererCore {
             }
 
             if entry.generation != Some(frame.generation) {
-                let y_rect = if needs_alloc { None } else { frame.dirty_rect };
+                let y_rect = frame.dirty_rect.filter(|_| entry.generation.is_some());
                 if let Some(plane_y) = &frame.planes[0] {
                     Self::upload_video_plane(
                         &self.resources.queue,
@@ -3853,6 +3871,10 @@ mod tests {
         renderer: &mut WgpuHeadlessRenderer,
         frame: &Arc<gpui::VideoFrameData>,
     ) -> anyhow::Result<image::RgbaImage> {
+        renderer.render_scene_to_image(&video_scene(frame), device_size(64, 36))
+    }
+
+    fn video_scene(frame: &Arc<gpui::VideoFrameData>) -> Scene {
         let bounds = Bounds {
             origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
             size: gpui::size(ScaledPixels(64.0), ScaledPixels(36.0)),
@@ -3866,7 +3888,24 @@ mod tests {
             frame: Arc::clone(frame),
         });
         scene.finish();
-        renderer.render_scene_to_image(&scene, device_size(64, 36))
+        scene
+    }
+
+    #[test]
+    fn a_partial_frame_after_a_skipped_one_is_uploaded_whole() -> anyhow::Result<()> {
+        let format = VideoPixelFormat::Yuv420p8;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        draw_video(&mut renderer, &video_frame(format, 1, None))?;
+        renderer
+            .core
+            .forget_skipped_video_frames(&video_scene(&video_frame(format, 2, None)));
+        let whole = video_frame(format, 3, None);
+        let mut partial = Arc::into_inner(video_frame(format, 3, None)).expect("one owner");
+        partial.dirty_rect = Some([0, 0, 16, 16]);
+        let actual = draw_video(&mut renderer, &Arc::new(partial))?;
+        let expected = draw_video(&mut WgpuHeadlessRenderer::new()?, &whole)?;
+        assert_eq!(actual, expected);
+        Ok(())
     }
 
     /// A frame whose samples depend on `seed` and their place, in `upload` or in planes of its own.

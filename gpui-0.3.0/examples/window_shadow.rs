@@ -174,7 +174,7 @@ impl Render for WindowShadow {
                                                         window.start_window_move();
                                                     },
                                                 )
-                                                .on_click(|e, window, _| {
+                                                .on_aux_click(|e, window, _| {
                                                     if e.is_right_click() {
                                                         window.show_window_menu(e.position());
                                                     }
